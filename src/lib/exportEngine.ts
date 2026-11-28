@@ -94,6 +94,32 @@ export function parseLinkDrawJSON(raw: string): { title?: string; graph: GraphDo
       }))
     : [{ id: 'page_1', title: 'Page 1', order: 0, createdAt: Date.now() }];
 
+  const normalizeChartData = (rawNode: Record<string, unknown>): GraphNode['chartData'] => {
+    const cd = (rawNode.chartData ?? rawNode.chart_data) as Record<string, unknown> | null | undefined;
+    if (!cd || typeof cd !== 'object' || !Array.isArray(cd.points)) return null;
+    const rawType = String(cd.chartType ?? cd.chart_type ?? 'bar');
+    const chartType = rawType === 'line' || rawType === 'pie' || rawType === 'scatter' ? rawType : 'bar';
+    return {
+      chartType,
+      title: cd.title ? String(cd.title) : '',
+      xLabel: cd.xLabel ? String(cd.xLabel) : '',
+      yLabel: cd.yLabel ? String(cd.yLabel) : '',
+      showValues: Boolean(cd.showValues),
+      showGrid: cd.showGrid !== false,
+      points: cd.points.map((pt) => {
+        const obj = (pt && typeof pt === 'object' ? pt : {}) as Record<string, unknown>;
+        const xNum = Number(obj.x);
+        const vNum = Number(obj.value);
+        return {
+          label: String(obj.label ?? ''),
+          value: Number.isFinite(vNum) ? vNum : 0,
+          ...(obj.x !== undefined && obj.x !== null && Number.isFinite(xNum) ? { x: xNum } : {}),
+          ...(obj.color ? { color: String(obj.color) } : {}),
+        };
+      }),
+    };
+  };
+
   const nodes: GraphNode[] = rawNodes.map((n: Record<string, unknown>, idx) => ({
     id: sanitizeId(n.id, `n_${idx}`),
     pageId: n.pageId || n.page_id ? sanitizeId(n.pageId ?? n.page_id, 'page_1') : undefined,
@@ -127,6 +153,11 @@ export function parseLinkDrawJSON(raw: string): { title?: string; graph: GraphDo
     locked: Boolean(n.locked),
     layer: (n.layer as GraphNode['layer']) ?? 'Data',
     tableData: normalizeTableData(n),
+    ...(n.mediaUrl || n.media_url ? { mediaUrl: String(n.mediaUrl ?? n.media_url) } : {}),
+    ...(n.mediaPoster || n.media_poster ? { mediaPoster: String(n.mediaPoster ?? n.media_poster) } : {}),
+    ...(n.mediaFit === 'contain' || n.mediaFit === 'cover' ? { mediaFit: n.mediaFit } : {}),
+    ...(n.mediaDuration ? { mediaDuration: String(n.mediaDuration) } : {}),
+    chartData: normalizeChartData(n),
     createdAt: toTimestampMs(n.createdAt ?? n.createdAtMs ?? n.created_at),
     updatedAt: toTimestampMs(n.updatedAt ?? n.updatedAtMs ?? n.updated_at),
   }));
@@ -302,6 +333,10 @@ export function exportSVG(doc: GraphDocument): string {
           : `<rect x="${x}" y="${y}" width="${n.w}" height="${n.h}" rx="${
               n.shape === 'rectangle' || n.shape === 'table' ? 4 : 12
             }" fill="${fillAttr}" stroke="${strokeAttr}" stroke-width="${strokeW}" />`;
+      const imgHref =
+        n.shape === 'image' && n.mediaUrl && !n.mediaUrl.startsWith('idb://')
+          ? `<image href="${escapeXml(n.mediaUrl)}" x="${x + 2}" y="${y + 2}" width="${Math.max(8, n.w - 4)}" height="${Math.max(8, n.h - (n.text?.trim() ? 26 : 4))}" preserveAspectRatio="${n.mediaFit === 'contain' ? 'xMidYMid meet' : 'xMidYMid slice'}" />`
+          : '';
       const iconStr = getIconDisplayText(n.icon);
       const label = (iconStr ? `${iconStr} ${n.text}` : n.text).trim();
       const fw = n.bold === true ? '700' : n.bold === false || n.shape === 'text' ? '400' : '600';
@@ -309,12 +344,13 @@ export function exportSVG(doc: GraphDocument): string {
       const tDec = n.underline ? ' text-decoration="underline"' : '';
       const fSize = n.fs ?? 13;
       const tFill = escapeXml(n.textColor || '#0f172a');
+      const textY = n.shape === 'image' || n.shape === 'video' ? y + n.h - 10 : n.y + 4;
       const textSvg = label
-        ? `<text x="${n.x}" y="${n.y + 4}" font-family="sans-serif" font-size="${fSize}" font-weight="${fw}"${fStyle}${tDec} fill="${tFill}" text-anchor="middle">${escapeXml(
+        ? `<text x="${n.x}" y="${textY}" font-family="sans-serif" font-size="${fSize}" font-weight="${fw}"${fStyle}${tDec} fill="${tFill}" text-anchor="middle">${escapeXml(
             label
           )}</text>`
         : '';
-      return `${shapeSvg}${textSvg}`;
+      return `${shapeSvg}${imgHref}${textSvg}`;
     })
     .join('\n  ');
 

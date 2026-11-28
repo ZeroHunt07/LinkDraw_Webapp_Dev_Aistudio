@@ -95,7 +95,11 @@ export function getShapeSafeTextBox(node: GraphNode): { maxW: number; maxH: numb
     case 'energy_profile':
     case 'scatter_plot':
     case 'bar_chart':
+    case 'line_chart':
       return { maxW: padW, maxH: 24, offsetY: -node.h * 0.4 };
+    case 'image':
+    case 'video':
+      return { maxW: padW, maxH: 22, offsetY: node.h * 0.5 - 14 };
     case 'opamp':
       return { maxW: Math.max(24, node.w * 0.44), maxH: Math.max(18, node.h * 0.45), offsetY: 0 };
     case 'resistor':
@@ -191,10 +195,16 @@ export function getShapeBoundaryPoint(node: GraphNode, fromX: number, fromY: num
     case 'circle':
     case 'meter_circle':
     case 'sphere_3d':
-    case 'pie_chart':
     case 'cell_animal':
     case 'petri_dish':
     case 'unit_circle': {
+      const denom = Math.hypot(ux / Math.max(1, hw), uy / Math.max(1, hh)) || 1;
+      return { x: cx + ux / denom, y: cy + uy / denom };
+    }
+    case 'pie_chart': {
+      if (node.chartData && node.chartData.points.length > 0) {
+        return rectIntersect(cx, cy, hw, hh, ux, uy);
+      }
       const denom = Math.hypot(ux / Math.max(1, hw), uy / Math.max(1, hh)) || 1;
       return { x: cx + ux / denom, y: cy + uy / denom };
     }
@@ -555,7 +565,7 @@ export function hitTestNode(wx: number, wy: number, node: GraphNode): boolean {
     node.shape === 'circle' ||
     node.shape === 'meter_circle' ||
     node.shape === 'sphere_3d' ||
-    node.shape === 'pie_chart' ||
+    (node.shape === 'pie_chart' && (!node.chartData || node.chartData.points.length === 0)) ||
     node.shape === 'petri_dish'
   ) {
     const nx = (wx - node.x) / hw;
@@ -763,6 +773,8 @@ export const ALL_NODE_SHAPES: { value: NodeShape; label: string }[] = [
   { value: 'table', label: 'Data Table' },
   { value: 'progress_bar', label: 'Progress Card' },
   { value: 'text', label: 'Plain Text' },
+  { value: 'image', label: 'Photo / Image' },
+  { value: 'video', label: 'Video Player' },
   { value: 'resistor', label: 'Resistor (Schematic)' },
   { value: 'capacitor', label: 'Capacitor (Schematic)' },
   { value: 'inductor', label: 'Inductor / Coil' },
@@ -815,6 +827,7 @@ export const ALL_NODE_SHAPES: { value: NodeShape; label: string }[] = [
   { value: 'bell_curve', label: 'Normal Bell Curve' },
   { value: 'pie_chart', label: 'Pie / Sector Chart' },
   { value: 'bar_chart', label: 'Bar Chart / Histogram' },
+  { value: 'line_chart', label: 'Line / Trend Chart' },
   { value: 'scatter_plot', label: 'Scatter Plot & Fit' },
   { value: 'box_plot', label: 'Box-and-Whisker Plot' },
   { value: 'fraction_bar', label: 'Fraction / Ratio Bar' },

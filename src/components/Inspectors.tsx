@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { FileText, Plus, Table, Trash2, X } from 'lucide-react';
+import { BarChart3, FileText, Film, ImagePlus, Plus, Table, Trash2, X } from 'lucide-react';
 import type {
   ArrowType,
   CanvasLayerName,
@@ -13,6 +13,7 @@ import type {
 } from '../types/linkdraw';
 import { ALL_NODE_SHAPES } from '../lib/geometry';
 import { IconEmojiTray, NodeIconBadge } from './IconEmojiTray';
+import { MediaDataStudioModal, type MediaDataTab } from './MediaDataStudio';
 
 const NODE_SWATCHES = [
   '#dbeafe',
@@ -59,6 +60,7 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
   const [newMetaKey, setNewMetaKey] = useState('');
   const [newMetaVal, setNewMetaVal] = useState('');
   const [showTableModal, setShowTableModal] = useState(false);
+  const [mediaStudioTab, setMediaStudioTab] = useState<MediaDataTab | null>(null);
 
   const applyChanges = () => {
     const parsedTags = tagsInput
@@ -477,7 +479,7 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
             </label>
           </div>
 
-          {/* Embedded Data Table Editor Trigger */}
+          {/* Embedded Data Table / Media / Chart Editor Triggers */}
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -503,6 +505,33 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
             >
               <Table className="w-4 h-4" />
               Edit Embedded Data Table
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setMediaStudioTab(
+                  draft.shape === 'image'
+                    ? 'photo'
+                    : draft.shape === 'video'
+                    ? 'video'
+                    : 'chart'
+                )
+              }
+              className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/30"
+            >
+              {draft.shape === 'image' ? (
+                <ImagePlus className="w-4 h-4" />
+              ) : draft.shape === 'video' ? (
+                <Film className="w-4 h-4" />
+              ) : (
+                <BarChart3 className="w-4 h-4" />
+              )}
+              {draft.shape === 'image'
+                ? 'Edit Photo Source'
+                : draft.shape === 'video'
+                ? 'Edit Video Source'
+                : 'Edit Chart / Graph Data'}
             </button>
 
             <button
@@ -627,6 +656,21 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
             setShowTableModal(false);
           }}
           onClose={() => setShowTableModal(false)}
+        />
+      )}
+
+      {mediaStudioTab && (
+        <MediaDataStudioModal
+          mode="edit"
+          initialTab={mediaStudioTab}
+          editingNode={draft}
+          defaultCenter={{ x: draft.x, y: draft.y }}
+          onInsertNode={() => undefined}
+          onUpdateNode={(updated) => {
+            setDraft(updated);
+            setMediaStudioTab(null);
+          }}
+          onClose={() => setMediaStudioTab(null)}
         />
       )}
     </div>

@@ -16,6 +16,8 @@ export type NodeShape =
   | 'table'
   | 'progress_bar'
   | 'text'
+  | 'image'
+  | 'video'
   | 'resistor'
   | 'capacitor'
   | 'inductor'
@@ -68,6 +70,7 @@ export type NodeShape =
   | 'bell_curve'
   | 'pie_chart'
   | 'bar_chart'
+  | 'line_chart'
   | 'scatter_plot'
   | 'box_plot'
   | 'fraction_bar'
@@ -137,6 +140,25 @@ export interface TableData {
   colWidths?: number[];
 }
 
+export type ChartType = 'bar' | 'line' | 'pie' | 'scatter';
+
+export interface ChartDataPoint {
+  label: string;
+  value: number;
+  x?: number;
+  color?: string;
+}
+
+export interface ChartData {
+  chartType: ChartType;
+  title?: string;
+  xLabel?: string;
+  yLabel?: string;
+  showValues?: boolean;
+  showGrid?: boolean;
+  points: ChartDataPoint[];
+}
+
 export interface GraphPage {
   id: string;
   title: string;
@@ -172,6 +194,11 @@ export interface GraphNode {
   locked?: boolean;
   layer: CanvasLayerName;
   tableData?: TableData | null;
+  mediaUrl?: string;
+  mediaPoster?: string;
+  mediaFit?: 'cover' | 'contain';
+  mediaDuration?: string;
+  chartData?: ChartData | null;
   highlightColor?: string | null;
   createdAt?: number;
   updatedAt?: number;

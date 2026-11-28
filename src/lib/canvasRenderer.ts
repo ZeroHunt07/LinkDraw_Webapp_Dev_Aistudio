@@ -17,6 +17,7 @@ import {
   wrapTextLines,
 } from './geometry';
 import { drawVectorNodeIcon, isVectorNodeIcon } from './nodeIcons';
+import { CHART_PALETTE, getCachedCanvasImage, parseEmbedVideoUrl } from './mediaStore';
 
 export function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
@@ -105,6 +106,12 @@ export function drawNodeShape(
 
   switch (shape) {
     case 'text':
+      return;
+    case 'image':
+    case 'video':
+      drawRoundedRect(ctx, x - hw, y - hh, w, h, 12);
+      if (isFilled) ctx.fill();
+      ctx.stroke();
       return;
     case 'rectangle':
     case 'table':
@@ -1048,6 +1055,10 @@ export function drawNodeShape(
       return;
     }
     case 'pie_chart': {
+      if (node.chartData && node.chartData.points.length > 0) {
+        drawDynamicChartContent(ctx, node, fill, border, isFilled, 'pie');
+        return;
+      }
       const cy = y - hh * 0.12;
       const r = Math.min(hw, hh) * 0.66;
       const slices = [
@@ -2040,6 +2051,10 @@ export function drawNodeShape(
       return;
     }
     case 'bar_chart': {
+      if (node.chartData && node.chartData.points.length > 0) {
+        drawDynamicChartContent(ctx, node, fill, border, isFilled, 'bar');
+        return;
+      }
       if (isFilled) {
         drawRoundedRect(ctx, x - hw, y - hh, w, h, 8);
         ctx.fill();
@@ -2068,7 +2083,53 @@ export function drawNodeShape(
       });
       return;
     }
+    case 'line_chart': {
+      if (node.chartData && node.chartData.points.length > 0) {
+        drawDynamicChartContent(ctx, node, fill, border, isFilled, 'line');
+        return;
+      }
+      if (isFilled) {
+        drawRoundedRect(ctx, x - hw, y - hh, w, h, 8);
+        ctx.fill();
+      }
+      const left = x - hw + 14;
+      const bot = y + hh - 12;
+      const right = x + hw - 10;
+      const top = y - hh + 20;
+      ctx.beginPath();
+      ctx.moveTo(left, top);
+      ctx.lineTo(left, bot);
+      ctx.lineTo(right, bot);
+      ctx.stroke();
+      const series = [0.24, 0.52, 0.4, 0.78, 0.9];
+      const spanX = Math.max(12, right - left - 14);
+      const spanY = Math.max(12, bot - top - 8);
+      ctx.save();
+      ctx.beginPath();
+      series.forEach((v, idx) => {
+        const px = left + 7 + (idx / (series.length - 1)) * spanX;
+        const py = bot - v * spanY;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.lineWidth = Math.max(2, (node.borderWidth ?? 1.8) + 0.4);
+      ctx.stroke();
+      ctx.fillStyle = border;
+      series.forEach((v, idx) => {
+        const px = left + 7 + (idx / (series.length - 1)) * spanX;
+        const py = bot - v * spanY;
+        ctx.beginPath();
+        ctx.arc(px, py, 3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+      return;
+    }
     case 'scatter_plot': {
+      if (node.chartData && node.chartData.points.length > 0) {
+        drawDynamicChartContent(ctx, node, fill, border, isFilled, 'scatter');
+        return;
+      }
       if (isFilled) {
         drawRoundedRect(ctx, x - hw, y - hh, w, h, 8);
         ctx.fill();
@@ -2566,6 +2627,7 @@ export function drawNodeLabelAndIcon(
     node.shape === 'unit_circle' ||
     node.shape === 'ellipse_conic' ||
     node.shape === 'bar_chart' ||
+    node.shape === 'line_chart' ||
     node.shape === 'scatter_plot' ||
     node.shape === 'box_plot' ||
     node.shape === 'fraction_bar' ||
@@ -2781,6 +2843,506 @@ export function drawTableContent(ctx: CanvasRenderingContext2D, node: GraphNode,
   }
 }
 
+function drawDynamicChartContent(
+  ctx: CanvasRenderingContext2D,
+  node: GraphNode,
+  fill: string,
+  border: string,
+  isFilled: boolean,
+  fallbackType: 'bar' | 'line' | 'pie' | 'scatter'
+) {
+  const chart = node.chartData;
+  if (!chart || chart.points.length === 0) return;
+
+  const { x, y, w, h } = node;
+  const hw = w / 2;
+  const hh = h / 2;
+  const x0 = x - hw;
+  const y0 = y - hh;
+
+  ctx.save();
+  drawRoundedRect(ctx, x0, y0, w, h, 10);
+  if (isFilled) {
+    ctx.fillStyle = fill;
+    ctx.fill();
+  }
+  ctx.strokeStyle = border;
+  ctx.stroke();
+
+  const inkColor = isFilled ? getContrastTextColor(fill) : border;
+  const mutedInk = inkColor === '#f8fafc' ? 'rgba(248, 250, 252, 0.68)' : 'rgba(15, 23, 42, 0.62)';
+  const gridColor = inkColor === '#f8fafc' ? 'rgba(248, 250, 252, 0.14)' : 'rgba(15, 23, 42, 0.11)';
+
+  const title = (chart.title || node.text || '').trim();
+  const titleH = title ? 22 : 8;
+  if (title) {
+    ctx.fillStyle = node.textColor || inkColor;
+    ctx.font = `700 ${Math.min(13, Math.max(10, node.fs ?? 12))}px "Plus Jakarta Sans", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(title, x, y0 + 13, w - 20);
+  }
+
+  const cType = chart.chartType || fallbackType;
+  const pts = chart.points;
+
+  if (cType === 'pie') {
+    const total = pts.reduce((acc, p) => acc + Math.max(0, Number(p.value) || 0), 0) || 1;
+    const contentTop = y0 + titleH + 4;
+    const contentH = Math.max(40, h - titleH - 12);
+    const showLegend = w >= 180;
+    const pieAreaW = showLegend ? w * 0.54 : w - 16;
+    const r = Math.max(18, Math.min(pieAreaW * 0.42, contentH * 0.44));
+    const cx = showLegend ? x0 + 12 + pieAreaW / 2 : x;
+    const cy = contentTop + contentH / 2;
+
+    let angle = -Math.PI / 2;
+    pts.forEach((pt, idx) => {
+      const val = Math.max(0, Number(pt.value) || 0);
+      const sliceAngle = (val / total) * Math.PI * 2;
+      const sliceColor = pt.color || CHART_PALETTE[idx % CHART_PALETTE.length];
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, r, angle, angle + sliceAngle);
+      ctx.closePath();
+      ctx.fillStyle = sliceColor;
+      ctx.fill();
+      ctx.strokeStyle = isFilled ? fill : '#ffffff';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      if (chart.showValues && sliceAngle > 0.38) {
+        const mid = angle + sliceAngle / 2;
+        const tx = cx + Math.cos(mid) * (r * 0.62);
+        const ty = cy + Math.sin(mid) * (r * 0.62);
+        ctx.fillStyle = getContrastTextColor(sliceColor);
+        ctx.font = '600 9px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${Math.round((val / total) * 100)}%`, tx, ty);
+      }
+      angle += sliceAngle;
+    });
+
+    if (showLegend) {
+      const legX = x0 + 14 + pieAreaW;
+      const legW = Math.max(40, x0 + w - legX - 10);
+      const maxItems = Math.min(pts.length, Math.max(2, Math.floor(contentH / 16)));
+      const itemH = Math.min(18, contentH / maxItems);
+      const startY = cy - (maxItems * itemH) / 2 + itemH / 2;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.font = '500 10px "Plus Jakarta Sans", sans-serif';
+      for (let i = 0; i < maxItems; i++) {
+        const pt = pts[i];
+        const ly = startY + i * itemH;
+        ctx.fillStyle = pt.color || CHART_PALETTE[i % CHART_PALETTE.length];
+        drawRoundedRect(ctx, legX, ly - 4, 8, 8, 2);
+        ctx.fill();
+        ctx.fillStyle = inkColor;
+        const pct = Math.round(((Math.max(0, Number(pt.value) || 0)) / total) * 100);
+        const legText = chart.showValues ? `${pt.label} (${pct}%)` : pt.label;
+        ctx.fillText(legText, legX + 12, ly, legW - 12);
+      }
+    }
+    ctx.restore();
+    return;
+  }
+
+  const leftPad = chart.yLabel ? 42 : 34;
+  const bottomPad = chart.xLabel ? 30 : 22;
+  const plotL = x0 + leftPad;
+  const plotR = x0 + w - 14;
+  const plotT = y0 + titleH + 8;
+  const plotB = y0 + h - bottomPad;
+  const plotW = Math.max(24, plotR - plotL);
+  const plotH = Math.max(24, plotB - plotT);
+
+  const rawVals = pts.map((p) => (Number.isFinite(Number(p.value)) ? Number(p.value) : 0));
+  const maxVal = Math.max(1, ...rawVals);
+  const minVal = cType === 'bar' ? Math.min(0, ...rawVals) : Math.min(0, ...rawVals);
+  const valSpan = Math.max(1e-6, maxVal - minVal);
+
+  // Gridlines + Y ticks
+  if (chart.showGrid !== false) {
+    ctx.strokeStyle = gridColor;
+    ctx.lineWidth = 0.8;
+    for (let g = 0; g <= 4; g++) {
+      const gy = plotB - (g / 4) * plotH;
+      ctx.beginPath();
+      ctx.moveTo(plotL, gy);
+      ctx.lineTo(plotR, gy);
+      ctx.stroke();
+    }
+  }
+
+  ctx.fillStyle = mutedInk;
+  ctx.font = '500 9px "JetBrains Mono", monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  [0, 0.5, 1].forEach((frac) => {
+    const tickVal = minVal + frac * valSpan;
+    const ty = plotB - frac * plotH;
+    const formatted = Math.abs(tickVal) >= 100 ? String(Math.round(tickVal)) : String(Math.round(tickVal * 10) / 10);
+    ctx.fillText(formatted, plotL - 4, ty, leftPad - 8);
+  });
+
+  // Axes
+  ctx.strokeStyle = mutedInk;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(plotL, plotT);
+  ctx.lineTo(plotL, plotB);
+  ctx.lineTo(plotR, plotB);
+  ctx.stroke();
+
+  // Axis Labels
+  if (chart.xLabel) {
+    ctx.fillStyle = mutedInk;
+    ctx.font = '500 9px "Plus Jakarta Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(chart.xLabel, (plotL + plotR) / 2, y0 + h - 3, plotW);
+  }
+  if (chart.yLabel) {
+    ctx.save();
+    ctx.translate(x0 + 10, (plotT + plotB) / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = mutedInk;
+    ctx.font = '500 9px "Plus Jakarta Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(chart.yLabel, 0, 0, plotH);
+    ctx.restore();
+  }
+
+  if (cType === 'bar') {
+    const slot = plotW / pts.length;
+    const barW = Math.max(6, Math.min(42, slot * 0.62));
+    const zeroY = plotB - ((0 - minVal) / valSpan) * plotH;
+
+    pts.forEach((pt, idx) => {
+      const v = Number(pt.value) || 0;
+      const vy = plotB - ((v - minVal) / valSpan) * plotH;
+      const bx = plotL + idx * slot + (slot - barW) / 2;
+      const topY = Math.min(vy, zeroY);
+      const bh = Math.max(2, Math.abs(zeroY - vy));
+      const barColor = pt.color || CHART_PALETTE[idx % CHART_PALETTE.length];
+
+      ctx.fillStyle = barColor;
+      drawRoundedRect(ctx, bx, topY, barW, bh, 3);
+      ctx.fill();
+
+      ctx.fillStyle = mutedInk;
+      ctx.font = '500 9px "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(pt.label, bx + barW / 2, plotB + 4, Math.max(18, slot - 2));
+
+      if (chart.showValues) {
+        ctx.fillStyle = inkColor;
+        ctx.font = '600 9px "JetBrains Mono", monospace';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(String(v), bx + barW / 2, topY - 2, Math.max(22, slot));
+      }
+    });
+  } else if (cType === 'line') {
+    const primaryColor = pts[0]?.color || '#2563eb';
+    const coords = pts.map((pt, idx) => {
+      const px = pts.length === 1 ? plotL + plotW / 2 : plotL + 10 + (idx / (pts.length - 1)) * Math.max(4, plotW - 20);
+      const v = Number(pt.value) || 0;
+      const py = plotB - ((v - minVal) / valSpan) * plotH;
+      return { px, py, pt, v };
+    });
+
+    // Area fill
+    if (coords.length > 1) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(coords[0].px, plotB);
+      coords.forEach((c) => ctx.lineTo(c.px, c.py));
+      ctx.lineTo(coords[coords.length - 1].px, plotB);
+      ctx.closePath();
+      ctx.fillStyle = primaryColor;
+      ctx.globalAlpha = 0.14;
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Line stroke
+    ctx.beginPath();
+    coords.forEach((c, idx) => (idx === 0 ? ctx.moveTo(c.px, c.py) : ctx.lineTo(c.px, c.py)));
+    ctx.strokeStyle = primaryColor;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+
+    coords.forEach((c, idx) => {
+      const dotColor = c.pt.color || primaryColor;
+      ctx.beginPath();
+      ctx.arc(c.px, c.py, 4, 0, Math.PI * 2);
+      ctx.fillStyle = dotColor;
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+
+      ctx.fillStyle = mutedInk;
+      ctx.font = '500 9px "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(c.pt.label, c.px, plotB + 4, Math.max(24, plotW / pts.length));
+
+      if (chart.showValues) {
+        ctx.fillStyle = inkColor;
+        ctx.font = '600 9px "JetBrains Mono", monospace';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(String(c.v), c.px, c.py - 6, 40);
+      }
+      void idx;
+    });
+  } else if (cType === 'scatter') {
+    const xs = pts.map((p, i) => (Number.isFinite(Number(p.x)) ? Number(p.x) : i + 1));
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const xSpan = Math.max(1e-6, maxX - minX);
+
+    const mapped = pts.map((pt, i) => {
+      const xv = xs[i];
+      const yv = Number(pt.value) || 0;
+      const px = plotL + 10 + ((xv - minX) / xSpan) * Math.max(4, plotW - 20);
+      const py = plotB - ((yv - minVal) / valSpan) * plotH;
+      return { px, py, xv, yv, pt, i };
+    });
+
+    // Optional linear trendline when >= 2 points
+    if (mapped.length >= 2) {
+      const n = mapped.length;
+      const sumX = mapped.reduce((s, p) => s + p.xv, 0);
+      const sumY = mapped.reduce((s, p) => s + p.yv, 0);
+      const sumXY = mapped.reduce((s, p) => s + p.xv * p.yv, 0);
+      const sumXX = mapped.reduce((s, p) => s + p.xv * p.xv, 0);
+      const denom = n * sumXX - sumX * sumX;
+      if (Math.abs(denom) > 1e-9) {
+        const slope = (n * sumXY - sumX * sumY) / denom;
+        const intercept = (sumY - slope * sumX) / n;
+        const yAtMin = slope * minX + intercept;
+        const yAtMax = slope * maxX + intercept;
+        const py1 = Math.max(plotT, Math.min(plotB, plotB - ((yAtMin - minVal) / valSpan) * plotH));
+        const py2 = Math.max(plotT, Math.min(plotB, plotB - ((yAtMax - minVal) / valSpan) * plotH));
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = mutedInk;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(plotL + 8, py1);
+        ctx.lineTo(plotR - 8, py2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // X ticks
+    ctx.fillStyle = mutedInk;
+    ctx.font = '500 9px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(String(Math.round(minX * 10) / 10), plotL + 10, plotB + 4);
+    ctx.fillText(String(Math.round(maxX * 10) / 10), plotR - 10, plotB + 4);
+
+    mapped.forEach((m) => {
+      const dotColor = m.pt.color || CHART_PALETTE[m.i % CHART_PALETTE.length];
+      ctx.beginPath();
+      ctx.arc(m.px, m.py, 4.4, 0, Math.PI * 2);
+      ctx.fillStyle = dotColor;
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      if (chart.showValues && m.pt.label) {
+        ctx.fillStyle = inkColor;
+        ctx.font = '500 9px "Plus Jakarta Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(m.pt.label, m.px, m.py - 6, 48);
+      }
+    });
+  }
+
+  ctx.restore();
+}
+
+export function drawMediaNodeContent(
+  ctx: CanvasRenderingContext2D,
+  node: GraphNode,
+  theme: ThemeMode,
+  onMediaReady?: () => void
+) {
+  if (node.shape !== 'image' && node.shape !== 'video') return;
+  const x0 = node.x - node.w / 2;
+  const y0 = node.y - node.h / 2;
+  const w = node.w;
+  const h = node.h;
+  const caption = (node.text ?? '').trim();
+  const captionH = caption ? 24 : 0;
+  const mediaX = x0 + 2;
+  const mediaY = y0 + 2;
+  const mediaW = Math.max(16, w - 4);
+  const mediaH = Math.max(16, h - 4 - captionH);
+
+  ctx.save();
+  drawRoundedRect(ctx, x0 + 1, y0 + 1, w - 2, h - 2, 11);
+  ctx.clip();
+
+  const isVideo = node.shape === 'video';
+  const parsedVideo = isVideo ? parseEmbedVideoUrl(node.mediaUrl) : null;
+  const imageSrc = isVideo ? (node.mediaPoster || parsedVideo?.posterUrl || '') : (node.mediaUrl || '');
+  const imgState = getCachedCanvasImage(imageSrc, onMediaReady);
+
+  // Background fill inside media region
+  ctx.fillStyle = isVideo
+    ? '#0f172a'
+    : theme === 'dark'
+    ? '#1e293b'
+    : theme === 'high_contrast'
+    ? '#111827'
+    : '#f1f5f9';
+  ctx.fillRect(mediaX - 2, mediaY - 2, mediaW + 4, mediaH + 4);
+
+  if (imgState.status === 'loaded' && imgState.img) {
+    const img = imgState.img;
+    const iw = Math.max(1, img.naturalWidth || img.width || 1);
+    const ih = Math.max(1, img.naturalHeight || img.height || 1);
+    const fit = node.mediaFit ?? 'cover';
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(mediaX - 1, mediaY - 1, mediaW + 2, mediaH + 2);
+    ctx.clip();
+
+    if (fit === 'contain') {
+      const scale = Math.min(mediaW / iw, mediaH / ih);
+      const dw = iw * scale;
+      const dh = ih * scale;
+      ctx.drawImage(img, mediaX + (mediaW - dw) / 2, mediaY + (mediaH - dh) / 2, dw, dh);
+    } else {
+      const scale = Math.max(mediaW / iw, mediaH / ih);
+      const dw = iw * scale;
+      const dh = ih * scale;
+      ctx.drawImage(img, mediaX + (mediaW - dw) / 2, mediaY + (mediaH - dh) / 2, dw, dh);
+    }
+    ctx.restore();
+  } else {
+    // Placeholder graphic
+    const cy = mediaY + mediaH / 2 - (isVideo ? 6 : 4);
+    ctx.strokeStyle = isVideo ? 'rgba(248, 250, 252, 0.45)' : 'rgba(100, 116, 139, 0.55)';
+    ctx.fillStyle = isVideo ? 'rgba(248, 250, 252, 0.55)' : 'rgba(100, 116, 139, 0.65)';
+    ctx.lineWidth = 1.6;
+    if (!isVideo) {
+      const bw = Math.min(44, mediaW * 0.35);
+      const bh = Math.min(32, mediaH * 0.36);
+      drawRoundedRect(ctx, node.x - bw / 2, cy - bh / 2, bw, bh, 5);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(node.x - bw * 0.2, cy - bh * 0.14, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(node.x - bw * 0.38, cy + bh * 0.32);
+      ctx.lineTo(node.x - bw * 0.06, cy - bh * 0.02);
+      ctx.lineTo(node.x + bw * 0.14, cy + bh * 0.18);
+      ctx.lineTo(node.x + bw * 0.28, cy + bh * 0.04);
+      ctx.lineTo(node.x + bw * 0.4, cy + bh * 0.32);
+      ctx.stroke();
+
+      ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      const hint =
+        imgState.status === 'loading'
+          ? 'Loading photo...'
+          : imgState.status === 'error'
+          ? 'Image failed to load'
+          : 'Add photo via Edit Photo';
+      ctx.fillText(hint, node.x, cy + bh / 2 + 6, mediaW - 16);
+    }
+  }
+
+  // Video play overlay & source/duration chips
+  if (isVideo) {
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.24)';
+    ctx.fillRect(mediaX - 1, mediaY - 1, mediaW + 2, mediaH + 2);
+
+    const playR = Math.max(14, Math.min(24, Math.min(mediaW, mediaH) * 0.2));
+    const playCy = mediaY + mediaH / 2;
+    ctx.beginPath();
+    ctx.arc(node.x, playCy, playR, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    // Play triangle
+    const tri = playR * 0.42;
+    ctx.beginPath();
+    ctx.moveTo(node.x - tri * 0.55, playCy - tri * 0.85);
+    ctx.lineTo(node.x + tri * 0.95, playCy);
+    ctx.lineTo(node.x - tri * 0.55, playCy + tri * 0.85);
+    ctx.closePath();
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+
+    // Source chip (top-left)
+    const badgeLabel = parsedVideo?.sourceLabel || 'Video';
+    ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
+    const bw = ctx.measureText(badgeLabel).width + 12;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+    drawRoundedRect(ctx, x0 + 8, y0 + 8, bw, 17, 6);
+    ctx.fill();
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(badgeLabel, x0 + 14, y0 + 16.5);
+
+    if (node.mediaDuration) {
+      const dw = ctx.measureText(node.mediaDuration).width + 10;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+      drawRoundedRect(ctx, x0 + w - dw - 8, y0 + 8, dw, 17, 6);
+      ctx.fill();
+      ctx.fillStyle = '#f8fafc';
+      ctx.textAlign = 'center';
+      ctx.fillText(node.mediaDuration, x0 + w - 8 - dw / 2, y0 + 16.5);
+    }
+  }
+
+  // Optional bottom caption bar
+  if (caption) {
+    const capY = y0 + h - captionH;
+    ctx.fillStyle = theme === 'dark' || theme === 'high_contrast'
+      ? 'rgba(15, 23, 42, 0.92)'
+      : 'rgba(255, 255, 255, 0.94)';
+    ctx.fillRect(x0, capY, w, captionH);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(x0, capY);
+    ctx.lineTo(x0 + w, capY);
+    ctx.stroke();
+
+    const capColor =
+      node.textColor || (theme === 'dark' || theme === 'high_contrast' ? '#f8fafc' : '#0f172a');
+    ctx.fillStyle = capColor;
+    const fw = node.bold === false ? '400' : '600';
+    const fsStyle = node.italic ? 'italic ' : '';
+    ctx.font = `${fsStyle}${fw} ${Math.min(12, Math.max(10, node.fs ?? 11))}px "Plus Jakarta Sans", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(caption, node.x, capY + captionH / 2, w - 16);
+  }
+
+  ctx.restore();
+}
+
 /**
  * Renders a static, print-ready full-graph snapshot (edges, nodes, stickies,
  * highlighter strokes, pen strokes) onto an arbitrary canvas context for PDF reports.
@@ -2873,9 +3435,18 @@ export function renderGraphSnapshotToContext(
         : node.borderColor || (theme === 'dark' ? '#64748b' : '#334155');
     drawNodeShape(ctx, node, fill, border);
 
-    if (node.shape === 'table' && node.tableData) {
+    const isDynamicChart =
+      (node.shape === 'bar_chart' ||
+        node.shape === 'line_chart' ||
+        node.shape === 'pie_chart' ||
+        node.shape === 'scatter_plot') &&
+      Boolean(node.chartData && node.chartData.points.length > 0);
+
+    if (node.shape === 'image' || node.shape === 'video') {
+      drawMediaNodeContent(ctx, node, theme);
+    } else if (node.shape === 'table' && node.tableData) {
       drawTableContent(ctx, node, theme);
-    } else {
+    } else if (!isDynamicChart) {
       drawNodeLabelAndIcon(ctx, node, theme);
     }
 

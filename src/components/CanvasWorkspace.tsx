@@ -4,6 +4,7 @@ import {
   AlignLeft,
   AlignStartVertical,
   Atom,
+  BarChart3,
   Bold,
   ChevronDown,
   ChevronLeft,
@@ -15,8 +16,10 @@ import {
   Eye,
   EyeOff,
   FileDown,
+  Film,
   FolderInput,
   Highlighter,
+  ImagePlus,
   Italic,
   Layers,
   Lock,
@@ -27,6 +30,7 @@ import {
   MousePointer2,
   Pen,
   Pencil,
+  Play,
   Plus,
   PlusSquare,
   Redo2,
@@ -36,7 +40,9 @@ import {
   SlidersHorizontal,
   Smile,
   Spline,
+  Square,
   StickyNote as StickyIcon,
+  Table as TableIcon,
   Trash2,
   Type,
   Underline,
@@ -76,6 +82,7 @@ import {
 } from '../lib/geometry';
 import {
   drawArrowhead,
+  drawMediaNodeContent,
   drawNodeLabelAndIcon,
   drawNodeShape,
   drawRoundedRect,
@@ -86,6 +93,14 @@ import { filterGraphByPage, normalizePages } from '../lib/templates';
 import { exportBoardToPDF } from '../lib/pdfExport';
 import { DiagramStudioModal, type DiagramImportPayload } from './DiagramStudioModal';
 import { IconEmojiTray, NodeIconBadge } from './IconEmojiTray';
+import { MediaDataStudioModal, type MediaDataTab } from './MediaDataStudio';
+import {
+  chartTypeFromShape,
+  getDefaultChartData,
+  getLocalMediaObjectUrl,
+  isLocalMediaUri,
+  parseEmbedVideoUrl,
+} from '../lib/mediaStore';
 import { makeSafeId } from '../lib/firestoreSync';
 
 interface CanvasWorkspaceProps {
@@ -216,6 +231,7 @@ const DRAWABLE_SHAPES: { value: NodeShape; label: string }[] = [
   { value: 'bell_curve', label: 'Bell Curve' },
   { value: 'pie_chart', label: 'Pie Chart' },
   { value: 'bar_chart', label: 'Bar Chart' },
+  { value: 'line_chart', label: 'Line Chart' },
   { value: 'scatter_plot', label: 'Scatter Plot' },
   { value: 'box_plot', label: 'Box Plot' },
   { value: 'fraction_bar', label: 'Fraction Bar' },
@@ -320,6 +336,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [exportingPdf, setExportingPdf] = useState(false);
   const [showDiagramStudio, setShowDiagramStudio] = useState(false);
   const [showIconTray, setShowIconTray] = useState(false);
+  const [mediaStudioState, setMediaStudioState] = useState<{
+    mode: 'insert' | 'edit';
+    tab: MediaDataTab;
+    node?: GraphNode | null;
+  } | null>(null);
+  const [playingVideoNodeId, setPlayingVideoNodeId] = useState<string | null>(null);
+  const [playingVideoSrc, setPlayingVideoSrc] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
   const [showSearch, setShowSearch] = useState(false);
   const [searchTypeFilter, setSearchTypeFilter] = useState<'all' | 'nodes' | 'stickies'>('all');
@@ -832,6 +855,46 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     const firstId = selectedNodeIds[0];
     return graph.nodes.find((n) => n.id === firstId) ?? null;
   }, [graph.nodes, selectedNodeIds]);
+
+  const playingVideoNode = useMemo(() => {
+    if (!playingVideoNodeId) return null;
+    return graph.nodes.find((n) => n.id === playingVideoNodeId && n.shape === 'video') ?? null;
+  }, [graph.nodes, playingVideoNodeId]);
+
+  useEffect(() => {
+    if (!playingVideoNode?.mediaUrl) {
+      setPlayingVideoSrc('');
+      return;
+    }
+    let cancelled = false;
+    if (isLocalMediaUri(playingVideoNode.mediaUrl)) {
+      void getLocalMediaObjectUrl(playingVideoNode.mediaUrl).then((resolved) => {
+        if (!cancelled) setPlayingVideoSrc(resolved ?? '');
+      });
+    } else {
+      setPlayingVideoSrc(playingVideoNode.mediaUrl);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [playingVideoNode?.id, playingVideoNode?.mediaUrl]);
+
+  const openMediaEditorForNode = useCallback((node: GraphNode) => {
+    if (node.shape === 'image') {
+      setMediaStudioState({ mode: 'edit', tab: 'photo', node });
+    } else if (node.shape === 'video') {
+      setMediaStudioState({ mode: 'edit', tab: 'video', node });
+    } else if (node.shape === 'table') {
+      setMediaStudioState({ mode: 'edit', tab: 'table', node });
+    } else if (
+      node.shape === 'bar_chart' ||
+      node.shape === 'line_chart' ||
+      node.shape === 'pie_chart' ||
+      node.shape === 'scatter_plot'
+    ) {
+      setMediaStudioState({ mode: 'edit', tab: 'chart', node });
+    }
+  }, []);
 
   const applyTextStyleToSelectedNodes = useCallback(
     (updates: {
@@ -1567,6 +1630,21 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             italic: Boolean(hitNode.italic),
             underline: Boolean(hitNode.underline),
           });
+        } else if (hitNode.shape === 'video') {
+          if (hitNode.mediaUrl) {
+            setPlayingVideoNodeId((curr) => (curr === hitNode.id ? null : hitNode.id));
+          } else {
+            openMediaEditorForNode(hitNode);
+          }
+        } else if (
+          hitNode.shape === 'image' ||
+          hitNode.shape === 'table' ||
+          hitNode.shape === 'bar_chart' ||
+          hitNode.shape === 'line_chart' ||
+          hitNode.shape === 'pie_chart' ||
+          hitNode.shape === 'scatter_plot'
+        ) {
+          openMediaEditorForNode(hitNode);
         } else {
           onInspectNode(hitNode);
         }
@@ -1916,15 +1994,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       const cx = isClick ? gest.startWx : (gest.startWx + gest.currWx) / 2;
       const cy = isClick ? gest.startWy : (gest.startWy + gest.currWy) / 2;
       const now = Date.now();
+      const isChartShape =
+        cfg.shape === 'bar_chart' ||
+        cfg.shape === 'line_chart' ||
+        cfg.shape === 'pie_chart' ||
+        cfg.shape === 'scatter_plot';
       const newShapeNode: GraphNode = {
         id: makeSafeId('n'),
         x: cx,
         y: cy,
-        w,
-        h,
-        text: '',
+        w: isClick && isChartShape ? 240 : w,
+        h: isClick && isChartShape ? 160 : h,
+        text: isChartShape ? 'Chart' : '',
         shape: cfg.shape,
-        color: cfg.fillColor,
+        color: isChartShape ? '#ffffff' : cfg.fillColor,
         filled: cfg.filled,
         borderColor: cfg.borderColor,
         borderWidth: cfg.borderWidth,
@@ -1933,6 +2016,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         tags: [],
         metadata: {},
         layer: 'Data',
+        ...(isChartShape
+          ? { chartData: getDefaultChartData(chartTypeFromShape(cfg.shape), 'Chart') }
+          : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -2392,10 +2478,19 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
             drawNodeShape(ctx, node, fill, border);
 
-            // Render Content (Table vs Progress vs Standard Label + Icon)
-            if (node.shape === 'table' && node.tableData) {
+            // Render Content (Media vs Table vs Dynamic Chart vs Standard Label + Icon)
+            const isDynamicChart =
+              (node.shape === 'bar_chart' ||
+                node.shape === 'line_chart' ||
+                node.shape === 'pie_chart' ||
+                node.shape === 'scatter_plot') &&
+              Boolean(node.chartData && node.chartData.points.length > 0);
+
+            if (node.shape === 'image' || node.shape === 'video') {
+              drawMediaNodeContent(ctx, node, theme);
+            } else if (node.shape === 'table' && node.tableData) {
               drawTableContent(ctx, node, theme);
-            } else {
+            } else if (!isDynamicChart) {
               drawNodeLabelAndIcon(ctx, node, theme);
             }
 
@@ -3133,6 +3228,63 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               >
                 Done
               </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Inline Interactive Video Player Overlay */}
+      {playingVideoNode && (() => {
+        const cam = cameraRef.current;
+        const parsed = parseEmbedVideoUrl(playingVideoNode.mediaUrl);
+        const pw = Math.max(280, Math.min(560, playingVideoNode.w * cam.scale));
+        const ph = Math.max(170, Math.min(360, playingVideoNode.h * cam.scale));
+        const left = playingVideoNode.x * cam.scale + cam.ox - pw / 2;
+        const top = playingVideoNode.y * cam.scale + cam.oy - ph / 2;
+        return (
+          <div
+            style={{ left: `${left}px`, top: `${top}px`, width: `${pw}px`, height: `${ph}px` }}
+            className="absolute z-30 flex flex-col rounded-xl overflow-hidden bg-slate-950 border-2 border-blue-500 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1 bg-slate-900 text-white text-[11px] shrink-0">
+              <span className="truncate font-medium">{playingVideoNode.text || 'Video'}</span>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openMediaEditorForNode(playingVideoNode)}
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px]"
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPlayingVideoNodeId(null)}
+                  className="p-0.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white"
+                  title="Close Video Player"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 bg-black flex items-center justify-center">
+              {parsed.kind === 'youtube' || parsed.kind === 'vimeo' ? (
+                <iframe
+                  src={parsed.embedUrl}
+                  title={playingVideoNode.text || 'Video Player'}
+                  className="w-full h-full border-0"
+                  allow="autoplay; encrypted-media; picture-in-picture"
+                  allowFullScreen
+                />
+              ) : playingVideoSrc ? (
+                <video
+                  src={playingVideoSrc}
+                  controls
+                  autoPlay
+                  className="w-full h-full object-contain bg-black"
+                />
+              ) : (
+                <span className="text-xs text-slate-400">Loading video...</span>
+              )}
             </div>
           </div>
         );
@@ -4123,6 +4275,91 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           </div>
         )}
 
+      {/* Selected Rich Media / Table / Chart Quick Data Edit Bar */}
+      {tool === 'select' &&
+        !inlineTextEdit &&
+        !showIconTray &&
+        firstSelectedNode &&
+        (firstSelectedNode.shape === 'image' ||
+          firstSelectedNode.shape === 'video' ||
+          firstSelectedNode.shape === 'table' ||
+          firstSelectedNode.shape === 'bar_chart' ||
+          firstSelectedNode.shape === 'line_chart' ||
+          firstSelectedNode.shape === 'pie_chart' ||
+          firstSelectedNode.shape === 'scatter_plot') && (
+          <div className="absolute bottom-20 sm:bottom-16 left-3 right-3 z-20 flex justify-center pointer-events-none">
+            <div className="pointer-events-auto flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 shadow-md text-xs text-slate-800 dark:text-slate-200">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-blue-600 dark:text-blue-400">
+                {firstSelectedNode.shape === 'image' ? (
+                  <ImagePlus className="w-3.5 h-3.5" />
+                ) : firstSelectedNode.shape === 'video' ? (
+                  <Film className="w-3.5 h-3.5" />
+                ) : firstSelectedNode.shape === 'table' ? (
+                  <TableIcon className="w-3.5 h-3.5" />
+                ) : (
+                  <BarChart3 className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {firstSelectedNode.shape === 'image'
+                    ? 'Photo'
+                    : firstSelectedNode.shape === 'video'
+                    ? 'Video'
+                    : firstSelectedNode.shape === 'table'
+                    ? 'Table'
+                    : 'Chart / Graph'}
+                </span>
+              </span>
+
+              {firstSelectedNode.text && (
+                <span className="max-w-[160px] truncate text-slate-500 dark:text-slate-400 border-l border-slate-200 dark:border-slate-700 pl-2">
+                  {firstSelectedNode.text}
+                </span>
+              )}
+
+              <button
+                type="button"
+                onClick={() => openMediaEditorForNode(firstSelectedNode)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium whitespace-nowrap shrink-0"
+              >
+                <Pencil className="w-3 h-3" />
+                <span>
+                  {firstSelectedNode.shape === 'image'
+                    ? 'Edit Photo'
+                    : firstSelectedNode.shape === 'video'
+                    ? 'Edit Video'
+                    : firstSelectedNode.shape === 'table'
+                    ? 'Edit Table Data'
+                    : 'Edit Chart Data'}
+                </span>
+              </button>
+
+              {firstSelectedNode.shape === 'video' && firstSelectedNode.mediaUrl && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPlayingVideoNodeId((curr) =>
+                      curr === firstSelectedNode.id ? null : firstSelectedNode.id
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium whitespace-nowrap shrink-0"
+                >
+                  {playingVideoNodeId === firstSelectedNode.id ? (
+                    <>
+                      <Square className="w-3 h-3" />
+                      <span>Stop</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3 h-3" />
+                      <span>Play Video</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
       {/* Diagram Studio Modal (Custom & Template Diagrams) */}
       {showDiagramStudio && (
         <DiagramStudioModal
@@ -4132,6 +4369,35 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           onImportToCanvas={handleImportDiagram}
           onNotify={onNotify}
           onClose={() => setShowDiagramStudio(false)}
+        />
+      )}
+
+      {/* Media & Data Studio Modal (Insert or Edit Photo, Video, Table, Chart) */}
+      {mediaStudioState && (
+        <MediaDataStudioModal
+          mode={mediaStudioState.mode}
+          initialTab={mediaStudioState.tab}
+          editingNode={mediaStudioState.node}
+          defaultCenter={getViewportWorldCenter()}
+          onInsertNode={(newNode) => {
+            const g = liveGraphRef.current;
+            const next: GraphDocument = { ...g, nodes: [...g.nodes, newNode] };
+            liveGraphRef.current = next;
+            onSelectionChange([newNode.id], null, null);
+            onCommitGraph(next, true);
+            setTool('select');
+          }}
+          onUpdateNode={(updatedNode) => {
+            const g = liveGraphRef.current;
+            const next: GraphDocument = {
+              ...g,
+              nodes: g.nodes.map((n) => (n.id === updatedNode.id ? updatedNode : n)),
+            };
+            liveGraphRef.current = next;
+            onCommitGraph(next, true);
+          }}
+          onNotify={onNotify}
+          onClose={() => setMediaStudioState(null)}
         />
       )}
 
@@ -4222,6 +4488,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           })}
 
           <div className="w-px h-5 bg-slate-200 dark:bg-slate-700 mx-0.5" />
+
+          <button
+            type="button"
+            onClick={() => setMediaStudioState({ mode: 'insert', tab: 'photo' })}
+            title="Insert Photo, Video, Table or Graph / Chart"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              mediaStudioState?.mode === 'insert'
+                ? 'bg-emerald-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <ImagePlus className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Insert</span>
+          </button>
 
           <button
             type="button"

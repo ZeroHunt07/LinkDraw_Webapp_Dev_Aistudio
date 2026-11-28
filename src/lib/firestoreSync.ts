@@ -141,6 +141,43 @@ export function encodeNodePayload(node: GraphNode): Record<string, unknown> {
       cells: row.map((c) => String(c ?? '')),
     }));
   }
+  if (node.mediaUrl) {
+    const cleanMedia = String(node.mediaUrl).trim();
+    if (cleanMedia.length > 0 && cleanMedia.length <= 180_000) {
+      payload.mediaUrl = cleanMedia;
+    }
+  }
+  if (node.mediaPoster) {
+    const cleanPoster = String(node.mediaPoster).trim();
+    if (cleanPoster.length > 0 && cleanPoster.length <= 65_000) {
+      payload.mediaPoster = cleanPoster;
+    }
+  }
+  if (node.mediaFit === 'contain' || node.mediaFit === 'cover') {
+    payload.mediaFit = node.mediaFit;
+  }
+  if (node.mediaDuration) {
+    payload.mediaDuration = String(node.mediaDuration).slice(0, 24);
+  }
+  if (node.chartData && Array.isArray(node.chartData.points)) {
+    const cType = node.chartData.chartType;
+    payload.chartData = {
+      chartType: cType === 'line' || cType === 'pie' || cType === 'scatter' ? cType : 'bar',
+      title: String(node.chartData.title ?? '').slice(0, 140),
+      xLabel: String(node.chartData.xLabel ?? '').slice(0, 80),
+      yLabel: String(node.chartData.yLabel ?? '').slice(0, 80),
+      showValues: Boolean(node.chartData.showValues),
+      showGrid: node.chartData.showGrid !== false,
+      points: node.chartData.points.slice(0, 60).map((pt) => ({
+        label: String(pt.label ?? '').slice(0, 60),
+        value: finiteNum(pt.value, 0),
+        ...(pt.x !== undefined && pt.x !== null && Number.isFinite(Number(pt.x))
+          ? { x: Number(pt.x) }
+          : {}),
+        ...(pt.color ? { color: String(pt.color).slice(0, 24) } : {}),
+      })),
+    };
+  }
   return payload;
 }
 
@@ -179,6 +216,35 @@ export function decodeNodePayload(id: string, p: Record<string, unknown>): Graph
 
   const rawPageId = p.pageId ?? p.page_id;
 
+  const rawChartObj = (p.chartData ?? p.chart_data) as Record<string, unknown> | null | undefined;
+  let chartData: GraphNode['chartData'] = null;
+  if (rawChartObj && typeof rawChartObj === 'object' && Array.isArray(rawChartObj.points)) {
+    const rawType = String(rawChartObj.chartType ?? rawChartObj.chart_type ?? 'bar');
+    const chartType =
+      rawType === 'line' || rawType === 'pie' || rawType === 'scatter' ? rawType : 'bar';
+    chartData = {
+      chartType,
+      title: rawChartObj.title ? String(rawChartObj.title) : '',
+      xLabel: rawChartObj.xLabel ? String(rawChartObj.xLabel) : '',
+      yLabel: rawChartObj.yLabel ? String(rawChartObj.yLabel) : '',
+      showValues: Boolean(rawChartObj.showValues),
+      showGrid: rawChartObj.showGrid !== false,
+      points: rawChartObj.points.map((pt) => {
+        const obj = (pt && typeof pt === 'object' ? pt : {}) as Record<string, unknown>;
+        return {
+          label: String(obj.label ?? ''),
+          value: finiteNum(obj.value, 0),
+          ...(obj.x !== undefined && obj.x !== null && Number.isFinite(Number(obj.x))
+            ? { x: Number(obj.x) }
+            : {}),
+          ...(obj.color ? { color: String(obj.color) } : {}),
+        };
+      }),
+    };
+  }
+
+  const rawMediaFit = p.mediaFit ?? p.media_fit;
+
   return {
     id: String(p.id ?? id),
     ...(rawPageId ? { pageId: String(rawPageId) } : {}),
@@ -214,6 +280,13 @@ export function decodeNodePayload(id: string, p: Record<string, unknown>): Graph
     locked: Boolean(p.locked),
     layer: (p.layer as GraphNode['layer']) ?? 'Data',
     tableData,
+    ...(p.mediaUrl || p.media_url ? { mediaUrl: String(p.mediaUrl ?? p.media_url) } : {}),
+    ...(p.mediaPoster || p.media_poster ? { mediaPoster: String(p.mediaPoster ?? p.media_poster) } : {}),
+    ...(rawMediaFit === 'contain' || rawMediaFit === 'cover' ? { mediaFit: rawMediaFit } : {}),
+    ...(p.mediaDuration || p.media_duration
+      ? { mediaDuration: String(p.mediaDuration ?? p.media_duration) }
+      : {}),
+    chartData,
     createdAt: toMillis(p.createdAtMs ?? p.createdAt ?? p.created_at),
     updatedAt: toMillis(p.updatedAtMs ?? p.updatedAt ?? p.updated_at),
   };
