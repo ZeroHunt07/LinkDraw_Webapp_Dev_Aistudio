@@ -198,6 +198,7 @@ export interface GraphNode {
   mediaPoster?: string;
   mediaFit?: 'cover' | 'contain';
   mediaDuration?: string;
+  mediaBlurred?: boolean;
   chartData?: ChartData | null;
   highlightColor?: string | null;
   createdAt?: number;
@@ -335,6 +336,16 @@ export interface NoteRecord {
   linkedNodeName: string | null;
   checklist: ChecklistItem[];
   wordCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkspacePrivacyConfig {
+  boardId: string;
+  ownerId: string;
+  locked: boolean;
+  passcodeHash: string | null;
+  blurImages: boolean;
   createdAt: number;
   updatedAt: number;
 }

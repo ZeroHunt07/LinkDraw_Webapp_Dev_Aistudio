@@ -25,6 +25,7 @@ import type {
   ThemeMode,
   UtilitySubTab,
   WorkspaceBoard,
+  WorkspacePrivacyConfig,
 } from './types/linkdraw';
 import { auth, signInWithGoogle, signOutUser, testConnection } from './lib/firebase';
 import {
@@ -36,6 +37,7 @@ import {
   deleteBoardComment,
   deleteUserNote,
   deleteWorkspaceBoard,
+  deleteWorkspaceLockConfig,
   fetchCollabBoardGraph,
   joinCollabBoardByCode,
   leaveCollabBoard,
@@ -44,12 +46,14 @@ import {
   renameCollabBoard,
   savePersonalBoardGraph,
   saveUserNote,
+  saveWorkspaceLockConfig,
   subscribeBoardComments,
   subscribeCollabBoards,
   subscribeCollabElements,
   subscribePersonalBoards,
   subscribePresence,
   subscribeUserNotes,
+  subscribeWorkspaceLocks,
   syncCollabElementDiff,
   updateCollabBoardSettings,
   upsertPresence,
@@ -75,6 +79,11 @@ import {
 import { CollaboratorsModal, CommentsDrawer } from './components/CollabModals';
 import { NotesStudio } from './components/NotesStudio';
 import { UtilitiesSuite } from './components/UtilitiesSuite';
+import {
+  LockedWorkspaceGate,
+  UnlockWorkspaceModal,
+  WorkspaceLockSetupModal,
+} from './components/WorkspaceLockModal';
 
 const EMPTY_GRAPH: GraphDocument = {
   pages: makeDefaultPages(),
@@ -115,6 +124,14 @@ function LinkDrawApp() {
   const [collabBoards, setCollabBoards] = useState<WorkspaceBoard[]>([]);
   const [personalBoards, setPersonalBoards] = useState<WorkspaceBoard[]>([]);
   const [notes, setNotes] = useState<NoteRecord[]>([]);
+  const [workspaceLocks, setWorkspaceLocks] = useState<Record<string, WorkspacePrivacyConfig>>({});
+  const [unlockedBoardIds, setUnlockedBoardIds] = useState<Set<string>>(() => new Set());
+  const [lockSetupBoard, setLockSetupBoard] = useState<WorkspaceBoard | null>(null);
+  const [unlockPrompt, setUnlockPrompt] = useState<{
+    board: WorkspaceBoard;
+    actionLabel: string;
+    onUnlocked: () => void;
+  } | null>(null);
   const [activeBoardId, setActiveBoardId] = useState<string | null>(null);
 
   // Active Canvas Graph + Pages + Undo/Redo
@@ -227,21 +244,27 @@ function LinkDrawApp() {
     return () => unsub();
   }, []);
 
-  // Subscribe to boards & notes when authenticated
+  // Subscribe to boards, notes & workspace privacy locks when authenticated
   useEffect(() => {
     if (!user) {
       setCollabBoards([]);
       setPersonalBoards([]);
       setNotes([]);
+      setWorkspaceLocks({});
+      setUnlockedBoardIds(new Set());
+      setLockSetupBoard(null);
+      setUnlockPrompt(null);
       return;
     }
     const unsubCollab = subscribeCollabBoards(user.uid, setCollabBoards);
     const unsubPersonal = subscribePersonalBoards(user.uid, setPersonalBoards);
     const unsubNotes = subscribeUserNotes(user.uid, setNotes);
+    const unsubLocks = subscribeWorkspaceLocks(user.uid, setWorkspaceLocks);
     return () => {
       unsubCollab();
       unsubPersonal();
       unsubNotes();
+      unsubLocks();
     };
   }, [user]);
 
@@ -556,6 +579,81 @@ function LinkDrawApp() {
     setHighlightedNodeIds(new Set());
     setHighlightedEdgeIds(new Set());
   }, []);
+
+  const isBoardLocked = useCallback(
+    (boardId: string | null | undefined) =>
+      Boolean(boardId && workspaceLocks[boardId]?.locked && !unlockedBoardIds.has(boardId)),
+    [workspaceLocks, unlockedBoardIds]
+  );
+
+  const unlockBoardForSession = useCallback((boardId: string) => {
+    setUnlockedBoardIds((prev) => {
+      if (prev.has(boardId)) return prev;
+      const next = new Set(prev);
+      next.add(boardId);
+      return next;
+    });
+  }, []);
+
+  const lockBoardForSession = useCallback(
+    (board: WorkspaceBoard) => {
+      setUnlockedBoardIds((prev) => {
+        if (!prev.has(board.id)) return prev;
+        const next = new Set(prev);
+        next.delete(board.id);
+        return next;
+      });
+      if (activeBoardIdRef.current === board.id) {
+        clearCanvasSelection();
+        setInspectedNode(null);
+        setInspectedEdge(null);
+        setInspectedSticky(null);
+        setShowCommentsDrawer(false);
+        setShowCollaboratorsModal(false);
+      }
+      notify(`Locked "${board.title}".`);
+    },
+    [clearCanvasSelection, notify]
+  );
+
+  const requireUnlock = useCallback(
+    (board: WorkspaceBoard, actionLabel: string, onUnlocked: () => void) => {
+      if (!isBoardLocked(board.id)) {
+        onUnlocked();
+        return;
+      }
+      setUnlockPrompt({ board, actionLabel, onUnlocked });
+    },
+    [isBoardLocked]
+  );
+
+  const handleToggleBlurAllImages = useCallback(
+    async (board: WorkspaceBoard) => {
+      if (!user) return;
+      const existing = workspaceLocks[board.id];
+      const nextBlur = !Boolean(existing?.blurImages);
+      try {
+        await saveWorkspaceLockConfig(user.uid, board.id, {
+          locked: Boolean(existing?.locked),
+          passcodeHash: existing?.passcodeHash ?? null,
+          blurImages: nextBlur,
+        });
+        notify(
+          nextBlur
+            ? 'All images & video thumbnails blurred in this workspace.'
+            : 'Workspace-wide image blur disabled.'
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Unable to update image blur setting.');
+      }
+    },
+    [user, workspaceLocks, notify]
+  );
+
+  const visibleNotes = useMemo(
+    () => notes.filter((n) => !n.boardId || !isBoardLocked(n.boardId)),
+    [notes, isBoardLocked]
+  );
 
   const handleSelectPage = useCallback(
     (pageId: string) => {
@@ -926,6 +1024,9 @@ function LinkDrawApp() {
       await deleteWorkspaceBoard(user.uid, board);
       notify(`Deleted "${board.title}".`);
     }
+    if (workspaceLocks[board.id]) {
+      deleteWorkspaceLockConfig(user.uid, board.id).catch(() => {});
+    }
     if (activeBoardId === board.id) {
       setActiveBoardId(null);
       setGraph(EMPTY_GRAPH);
@@ -1117,6 +1218,9 @@ function LinkDrawApp() {
       ? graph.nodes.find((n) => n.id === selectedNodeIds[0]) ?? null
       : null;
 
+  const activeBoardLockConfig = activeBoard ? workspaceLocks[activeBoard.id] ?? null : null;
+  const activeBoardLocked = Boolean(activeBoard && isBoardLocked(activeBoard.id));
+
   return (
     <div className="h-screen w-screen flex flex-col md:flex-row bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
       {/* Desktop Navigation Rail */}
@@ -1175,11 +1279,27 @@ function LinkDrawApp() {
             onDuplicateBoard={handleDuplicateBoard}
             onPromoteToShared={handlePromoteToShared}
             onDeleteOrLeaveBoard={handleDeleteOrLeaveBoard}
+            workspaceLocks={workspaceLocks}
+            unlockedBoardIds={unlockedBoardIds}
+            onOpenLockSetup={(b) => setLockSetupBoard(b)}
+            onQuickRelockBoard={lockBoardForSession}
+            onRequireUnlock={requireUnlock}
             onNotify={notify}
           />
         )}
 
-        {section === 'canvas' && activeBoard && (
+        {section === 'canvas' && activeBoard && activeBoardLocked && (
+          <LockedWorkspaceGate
+            board={activeBoard}
+            hasPasscode={Boolean(activeBoardLockConfig?.passcodeHash)}
+            onRequestUnlock={() =>
+              requireUnlock(activeBoard, 'Open Workspace', () => setSection('canvas'))
+            }
+            onBackToWorkspaces={() => setSection('workspaces')}
+          />
+        )}
+
+        {section === 'canvas' && activeBoard && !activeBoardLocked && (
           <CanvasWorkspace
             board={activeBoard}
             uid={user.uid}
@@ -1219,6 +1339,11 @@ function LinkDrawApp() {
             onInspectSticky={(s) => setInspectedSticky(s)}
             onOpenComments={() => setShowCommentsDrawer(true)}
             onOpenCollaborators={() => setShowCollaboratorsModal(true)}
+            blurAllImages={Boolean(activeBoardLockConfig?.blurImages)}
+            hasWorkspaceLock={Boolean(activeBoardLockConfig?.locked)}
+            onToggleBlurAllImages={() => void handleToggleBlurAllImages(activeBoard)}
+            onLockWorkspaceNow={() => lockBoardForSession(activeBoard)}
+            onOpenWorkspaceLockSetup={() => setLockSetupBoard(activeBoard)}
             onNotify={notify}
           />
         )}
@@ -1235,13 +1360,22 @@ function LinkDrawApp() {
           </div>
         )}
 
-        {section === 'notes' && (
+        {section === 'notes' && activeBoard && activeBoardLocked && (
+          <LockedWorkspaceGate
+            board={activeBoard}
+            hasPasscode={Boolean(activeBoardLockConfig?.passcodeHash)}
+            onRequestUnlock={() => requireUnlock(activeBoard, 'View Workspace Notes', () => {})}
+            onBackToWorkspaces={() => setSection('workspaces')}
+          />
+        )}
+
+        {section === 'notes' && (!activeBoard || !activeBoardLocked) && (
           <NotesStudio
             uid={user.uid}
             boardId={activeBoardId}
             boardTitle={activeBoard?.title}
             nodes={graph.nodes}
-            notes={notes}
+            notes={visibleNotes}
             initialSelectedNodeId={notesTargetNodeId}
             onSaveNote={async (note, isNew, silent) => {
               await saveUserNote(user.uid, note, isNew);
@@ -1300,7 +1434,17 @@ function LinkDrawApp() {
           />
         )}
 
-        {section === 'utilities' && (
+        {section === 'utilities' && utilitySubTab !== 'settings' && activeBoard && activeBoardLocked && (
+          <LockedWorkspaceGate
+            board={activeBoard}
+            hasPasscode={Boolean(activeBoardLockConfig?.passcodeHash)}
+            onRequestUnlock={() => requireUnlock(activeBoard, 'Open Workspace Tools', () => {})}
+            onBackToWorkspaces={() => setSection('workspaces')}
+          />
+        )}
+
+        {section === 'utilities' &&
+          (utilitySubTab === 'settings' || !activeBoard || !activeBoardLocked) && (
           <UtilitiesSuite
             activeSubTab={utilitySubTab}
             onSubTabChange={setUtilitySubTab}
@@ -1501,12 +1645,63 @@ function LinkDrawApp() {
           }}
           onDeleteBoard={async () => {
             await deleteWorkspaceBoard(user.uid, activeBoard);
+            if (workspaceLocks[activeBoard.id]) {
+              deleteWorkspaceLockConfig(user.uid, activeBoard.id).catch(() => {});
+            }
             setActiveBoardId(null);
             setGraph(EMPTY_GRAPH);
             setSection('workspaces');
           }}
           onNotify={notify}
           onClose={() => setShowCollaboratorsModal(false)}
+        />
+      )}
+
+      {lockSetupBoard && (
+        <WorkspaceLockSetupModal
+          board={lockSetupBoard}
+          config={workspaceLocks[lockSetupBoard.id] ?? null}
+          onSaveConfig={async (opts) => {
+            await saveWorkspaceLockConfig(user.uid, lockSetupBoard.id, {
+              locked: opts.locked,
+              passcodeHash: opts.passcodeHash,
+              blurImages: opts.blurImages,
+            });
+            if (opts.locked && opts.lockNow) {
+              lockBoardForSession(lockSetupBoard);
+            } else if (!opts.locked) {
+              setUnlockedBoardIds((prev) => {
+                if (!prev.has(lockSetupBoard.id)) return prev;
+                const next = new Set(prev);
+                next.delete(lockSetupBoard.id);
+                return next;
+              });
+            }
+          }}
+          onNotify={notify}
+          onClose={() => setLockSetupBoard(null)}
+        />
+      )}
+
+      {unlockPrompt && workspaceLocks[unlockPrompt.board.id] && (
+        <UnlockWorkspaceModal
+          board={unlockPrompt.board}
+          config={workspaceLocks[unlockPrompt.board.id]}
+          actionLabel={unlockPrompt.actionLabel}
+          onUnlockSession={() => {
+            unlockBoardForSession(unlockPrompt.board.id);
+            unlockPrompt.onUnlocked();
+          }}
+          onRemoveLockPermanently={async () => {
+            const existing = workspaceLocks[unlockPrompt.board.id];
+            await saveWorkspaceLockConfig(user.uid, unlockPrompt.board.id, {
+              locked: false,
+              passcodeHash: null,
+              blurImages: Boolean(existing?.blurImages),
+            });
+            notify(`Lock removed from "${unlockPrompt.board.title}".`);
+          }}
+          onClose={() => setUnlockPrompt(null)}
         />
       )}
 

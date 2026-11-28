@@ -11,6 +11,7 @@ export interface PdfReportOptions {
   printWhiteBackground: boolean;
   theme: ThemeMode;
   includeSummaryPage: boolean;
+  blurAllImages?: boolean;
 }
 
 function computeGraphBounds(doc: GraphDocument): {
@@ -53,7 +54,8 @@ function computeGraphBounds(doc: GraphDocument): {
 
 function renderGraphToPngDataUrl(
   doc: GraphDocument,
-  effectiveTheme: ThemeMode
+  effectiveTheme: ThemeMode,
+  blurAllImages = false
 ): { dataUrl: string; worldW: number; worldH: number } {
   const { minX, minY, maxX, maxY } = computeGraphBounds(doc);
   const worldW = Math.max(320, maxX - minX);
@@ -98,7 +100,7 @@ function renderGraphToPngDataUrl(
     }
   }
 
-  renderGraphSnapshotToContext(ctx, doc, effectiveTheme);
+  renderGraphSnapshotToContext(ctx, doc, effectiveTheme, blurAllImages);
   ctx.restore();
 
   return {
@@ -116,6 +118,7 @@ export function exportBoardToPDF(opts: PdfReportOptions): string {
     printWhiteBackground,
     theme,
     includeSummaryPage,
+    blurAllImages = false,
   } = opts;
 
   const effectiveTheme: ThemeMode = printWhiteBackground ? 'light' : theme;
@@ -193,7 +196,7 @@ export function exportBoardToPDF(opts: PdfReportOptions): string {
       pdf.rect(margin, frameTop, frameW, frameH, 'S');
     }
 
-    const { dataUrl, worldW, worldH } = renderGraphToPngDataUrl(graph, effectiveTheme);
+    const { dataUrl, worldW, worldH } = renderGraphToPngDataUrl(graph, effectiveTheme, blurAllImages);
     if (dataUrl) {
       const innerPad = 3;
       const availW = frameW - innerPad * 2;

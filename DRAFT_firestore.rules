@@ -161,6 +161,18 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidWorkspaceLock(data) {
+      return data.keys().hasAll(['ownerId', 'boardId', 'locked', 'blurImages', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'boardId', 'locked', 'passcodeHash', 'blurImages', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.boardId)
+        && data.locked is bool
+        && (!('passcodeHash' in data) || data.passcodeHash == null || (data.passcodeHash is string && data.passcodeHash.size() <= 256))
+        && data.blurImages is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collab Board Action Helpers ---
     function isBoardOwnerUpdate() {
       return existing().ownerId == request.auth.uid
@@ -420,6 +432,31 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (isNoteStandardUpdate() || isNoteLegacyMigrationUpdate());
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(noteId) && request.auth.uid == userId;
+      }
+
+      match /workspace_locks/{boardId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(boardId) && request.auth.uid == userId;
+        allow list: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(boardId)
+          && request.auth.uid == userId
+          && isValidWorkspaceLock(incoming())
+          && incoming().ownerId == userId
+          && incoming().boardId == boardId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(boardId)
+          && request.auth.uid == userId
+          && isValidWorkspaceLock(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().boardId == existing().boardId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['locked', 'passcodeHash', 'blurImages', 'updatedAt']);
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(boardId) && request.auth.uid == userId;
       }
     }
   }

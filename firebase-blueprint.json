@@ -143,6 +143,21 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "WorkspaceLock": {
+      "title": "WorkspaceLock",
+      "description": "User-private workspace privacy lock and image blur settings per board",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "boardId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "locked": { "type": "boolean" },
+        "passcodeHash": { "type": "string", "maxLength": 256 },
+        "blurImages": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "boardId", "locked", "blurImages", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -173,6 +188,10 @@
     "/users/{userId}/notes/{noteId}": {
       "schema": { "$ref": "#/entities/StudioNote" },
       "description": "User-private Document Studio notes"
+    },
+    "/users/{userId}/workspace_locks/{boardId}": {
+      "schema": { "$ref": "#/entities/WorkspaceLock" },
+      "description": "User-private workspace privacy lock and image blur preferences"
     }
   }
 }

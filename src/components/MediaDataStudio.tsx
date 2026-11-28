@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Check,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   Film,
   ImagePlus,
@@ -102,6 +104,10 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
   const [photoStats, setPhotoStats] = useState<string>('');
   const [photoProcessing, setPhotoProcessing] = useState(false);
   const [photoPreviewResolved, setPhotoPreviewResolved] = useState<string>('');
+  const [photoBlurred, setPhotoBlurred] = useState<boolean>(
+    editingNode?.shape === 'image' ? Boolean(editingNode.mediaBlurred) : false
+  );
+  const [photoPeekPreview, setPhotoPeekPreview] = useState(false);
 
   // --- Video state ---
   const [videoUrl, setVideoUrl] = useState<string>(
@@ -125,6 +131,9 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
   const [videoProcessing, setVideoProcessing] = useState(false);
   const [videoPreviewSrc, setVideoPreviewSrc] = useState<string>('');
   const [videoTestPlay, setVideoTestPlay] = useState(false);
+  const [videoPosterBlurred, setVideoPosterBlurred] = useState<boolean>(
+    editingNode?.shape === 'video' ? Boolean(editingNode.mediaBlurred) : false
+  );
 
   // --- Table state ---
   const [tableTitle, setTableTitle] = useState<string>(
@@ -335,6 +344,7 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
           h: photoHeight,
           mediaUrl: cleanUrl,
           mediaFit: photoFit,
+          mediaBlurred: photoBlurred || undefined,
           updatedAt: now,
         });
       } else {
@@ -351,6 +361,7 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
           borderWidth: 1.5,
           mediaUrl: cleanUrl,
           mediaFit: photoFit,
+          ...(photoBlurred ? { mediaBlurred: true } : {}),
           tags: [],
           metadata: {},
           layer: 'Data',
@@ -379,6 +390,7 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
           mediaUrl: cleanUrl,
           mediaPoster: effectivePoster,
           mediaDuration: videoDuration.trim() || undefined,
+          mediaBlurred: videoPosterBlurred || undefined,
           updatedAt: now,
         });
       } else {
@@ -396,6 +408,7 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
           mediaUrl: cleanUrl,
           mediaPoster: effectivePoster,
           mediaDuration: videoDuration.trim() || undefined,
+          ...(videoPosterBlurred ? { mediaBlurred: true } : {}),
           tags: [],
           metadata: {},
           layer: 'Data',
@@ -680,20 +693,55 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
                     </select>
                   </div>
                 </div>
+
+                <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 cursor-pointer">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <EyeOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span className="text-xs font-medium">Blur photo by default on canvas</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={photoBlurred}
+                    onChange={(e) => setPhotoBlurred(e.target.checked)}
+                    className="w-4 h-4 accent-amber-600 shrink-0"
+                  />
+                </label>
               </div>
 
               <div className="flex flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 overflow-hidden min-h-[240px]">
-                <div className="px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-500">
-                  Live Photo Preview
+                <div className="flex items-center justify-between px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-500">
+                  <span>Live Photo Preview</span>
+                  {photoBlurred && photoPreviewResolved && (
+                    <button
+                      type="button"
+                      onClick={() => setPhotoPeekPreview((v) => !v)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[10px] font-semibold"
+                    >
+                      {photoPeekPreview ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      {photoPeekPreview ? 'Hide' : 'Peek'}
+                    </button>
+                  )}
                 </div>
                 <div className="flex-1 flex flex-col items-center justify-center p-3">
                   {photoPreviewResolved ? (
-                    <div className="w-full max-w-[280px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
-                      <img
-                        src={photoPreviewResolved}
-                        alt={photoCaption || 'Preview'}
-                        className={`w-full h-44 ${photoFit === 'contain' ? 'object-contain bg-slate-100 dark:bg-slate-800' : 'object-cover'}`}
-                      />
+                    <div className="relative w-full max-w-[280px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
+                      <div className="relative overflow-hidden h-44">
+                        <img
+                          src={photoPreviewResolved}
+                          alt={photoCaption || 'Preview'}
+                          className={`w-full h-44 transition-all ${
+                            photoFit === 'contain' ? 'object-contain bg-slate-100 dark:bg-slate-800' : 'object-cover'
+                          } ${photoBlurred && !photoPeekPreview ? 'blur-xl scale-110' : ''}`}
+                        />
+                        {photoBlurred && !photoPeekPreview && (
+                          <div className="absolute inset-0 bg-slate-950/45 flex flex-col items-center justify-center gap-1.5 text-white">
+                            <span className="p-2 rounded-full bg-slate-900/80 border border-white/60">
+                              <EyeOff className="w-4 h-4" />
+                            </span>
+                            <span className="text-[11px] font-semibold">Blurred on canvas</span>
+                          </div>
+                        )}
+                      </div>
                       {photoCaption.trim() && (
                         <div className="px-3 py-1.5 text-xs font-medium text-center border-t border-slate-200 dark:border-slate-800 truncate">
                           {photoCaption}
@@ -796,6 +844,19 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
                     </select>
                   </div>
                 </div>
+
+                <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 cursor-pointer">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <EyeOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span className="text-xs font-medium">Blur video thumbnail on canvas</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={videoPosterBlurred}
+                    onChange={(e) => setVideoPosterBlurred(e.target.checked)}
+                    className="w-4 h-4 accent-amber-600 shrink-0"
+                  />
+                </label>
               </div>
 
               <div className="flex flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-950 text-white overflow-hidden min-h-[240px]">
@@ -841,7 +902,9 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
                         <img
                           src={videoPoster || parsedVideo.posterUrl}
                           alt={videoTitle}
-                          className="w-full h-full object-cover opacity-85"
+                          className={`w-full h-full object-cover opacity-85 ${
+                            videoPosterBlurred ? 'blur-xl scale-110' : ''
+                          }`}
                         />
                       )}
                       <button

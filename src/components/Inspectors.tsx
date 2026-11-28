@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { BarChart3, FileText, Film, ImagePlus, Plus, Table, Trash2, X } from 'lucide-react';
+import { BarChart3, EyeOff, FileText, Film, ImagePlus, Plus, Table, Trash2, X } from 'lucide-react';
 import type {
   ArrowType,
   CanvasLayerName,
@@ -478,6 +478,21 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
               />
             </label>
           </div>
+
+          {(draft.shape === 'image' || draft.shape === 'video') && (
+            <label className="flex items-center justify-between p-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 cursor-pointer">
+              <span className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200">
+                <EyeOff className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                {draft.shape === 'image' ? 'Blur Image on Canvas (Privacy)' : 'Blur Video Thumbnail (Privacy)'}
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(draft.mediaBlurred)}
+                onChange={(e) => setDraft({ ...draft, mediaBlurred: e.target.checked })}
+                className="w-4 h-4 accent-amber-600"
+              />
+            </label>
+          )}
 
           {/* Embedded Data Table / Media / Chart Editor Triggers */}
           <div className="flex flex-wrap items-center gap-2">

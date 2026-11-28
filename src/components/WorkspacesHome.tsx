@@ -2,19 +2,27 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   Copy,
   Download,
+  EyeOff,
   FolderOpen,
   KeyRound,
+  Lock,
   LogOut,
   Plus,
   Radio,
   Search,
   Share2,
+  Shield,
   Trash2,
   Upload,
   Users,
   X,
 } from 'lucide-react';
-import type { GraphDocument, StarterTemplateId, WorkspaceBoard } from '../types/linkdraw';
+import type {
+  GraphDocument,
+  StarterTemplateId,
+  WorkspaceBoard,
+  WorkspacePrivacyConfig,
+} from '../types/linkdraw';
 import { exportLinkDrawJSON, parseLinkDrawJSON, triggerFileDownload } from '../lib/exportEngine';
 import { fetchCollabBoardGraph } from '../lib/firestoreSync';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -36,6 +44,11 @@ interface WorkspacesHomeProps {
   onDuplicateBoard: (board: WorkspaceBoard) => Promise<void>;
   onPromoteToShared: (board: WorkspaceBoard) => Promise<void>;
   onDeleteOrLeaveBoard: (board: WorkspaceBoard) => Promise<void>;
+  workspaceLocks: Record<string, WorkspacePrivacyConfig>;
+  unlockedBoardIds: Set<string>;
+  onOpenLockSetup: (board: WorkspaceBoard) => void;
+  onQuickRelockBoard: (board: WorkspaceBoard) => void;
+  onRequireUnlock: (board: WorkspaceBoard, actionLabel: string, onUnlocked: () => void) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -76,6 +89,11 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
   onDuplicateBoard,
   onPromoteToShared,
   onDeleteOrLeaveBoard,
+  workspaceLocks,
+  unlockedBoardIds,
+  onOpenLockSetup,
+  onQuickRelockBoard,
+  onRequireUnlock,
   onNotify,
 }) => {
   const [filter, setFilter] = useState<'all' | 'shared' | 'personal'>('all');
@@ -104,6 +122,10 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
         if (filter === 'shared' && b.kind !== 'shared') return false;
         if (filter === 'personal' && b.kind !== 'personal') return false;
         if (!q) return true;
+        const lockedNow = Boolean(workspaceLocks[b.id]?.locked && !unlockedBoardIds.has(b.id));
+        if (lockedNow) {
+          return b.title.toLowerCase().includes(q);
+        }
         return (
           b.title.toLowerCase().includes(q) ||
           b.description.toLowerCase().includes(q) ||
@@ -111,7 +133,7 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
         );
       })
       .sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [boards, filter, search]);
+  }, [boards, filter, search, workspaceLocks, unlockedBoardIds]);
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -298,6 +320,18 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
               const isActive = board.id === activeBoardId;
               const memberCount = board.memberUids?.length ?? 1;
               const nodeCount = board.graphData?.nodes.length;
+              const lockCfg = workspaceLocks[board.id];
+              const isConfiguredLocked = Boolean(lockCfg?.locked);
+              const isEffectivelyLocked = isConfiguredLocked && !unlockedBoardIds.has(board.id);
+              const isBlurOn = Boolean(lockCfg?.blurImages);
+
+              const runOrUnlock = (actionLabel: string, fn: () => void) => {
+                if (isEffectivelyLocked) {
+                  onRequireUnlock(board, actionLabel, fn);
+                } else {
+                  fn();
+                }
+              };
 
               return (
                 <div
@@ -305,16 +339,21 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
                   className={`flex flex-col justify-between bg-white dark:bg-slate-900 border rounded-xl p-5 transition-colors ${
                     isActive
                       ? 'border-blue-500 dark:border-blue-500'
+                      : isEffectivelyLocked
+                      ? 'border-amber-200 dark:border-amber-900/60 hover:border-amber-300 dark:hover:border-amber-800'
                       : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                   }`}
                 >
                   <div className="space-y-2.5">
                     <div className="flex items-start justify-between gap-3">
                       <button
-                        onClick={() => onSelectBoard(board)}
-                        className="text-left font-semibold text-base text-slate-900 dark:text-slate-100 hover:text-blue-600 dark:hover:text-blue-400 transition-colors line-clamp-1"
+                        onClick={() => runOrUnlock('Open Workspace', () => onSelectBoard(board))}
+                        className="inline-flex items-center gap-1.5 min-w-0 text-left font-semibold text-base text-slate-900 dark:text-slate-100 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
                       >
-                        {board.title}
+                        {isEffectivelyLocked && (
+                          <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        )}
+                        <span className="truncate">{board.title}</span>
                       </button>
                       <span
                         className={`text-xs font-medium whitespace-nowrap shrink-0 ${
@@ -328,12 +367,27 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
                     </div>
 
                     <p className="text-sm text-slate-500 dark:text-slate-400 line-clamp-2 min-h-[2.5rem]">
-                      {board.description || 'No description provided.'}
+                      {isEffectivelyLocked
+                        ? 'Locked workspace — unlock to view details and canvas.'
+                        : board.description || 'No description provided.'}
                     </p>
 
                     {/* Unboxed clean metadata */}
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums pt-1">
-                      {board.kind === 'shared' ? (
+                      {isEffectivelyLocked ? (
+                        <>
+                          <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium">
+                            <Lock className="w-3 h-3" />
+                            {lockCfg?.passcodeHash ? 'PIN Protected' : 'Privacy Covered'}
+                          </span>
+                          {board.kind === 'shared' && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono">••••••</span>
+                            </>
+                          )}
+                        </>
+                      ) : board.kind === 'shared' ? (
                         <>
                           <span className="inline-flex items-center gap-1">
                             <Users className="w-3.5 h-3.5" />
@@ -351,6 +405,15 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
                           <span>{board.graphData?.edges.length ?? 0} edges</span>
                         </>
                       )}
+                      {isBlurOn && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
+                            <EyeOff className="w-3 h-3" />
+                            Photos blurred
+                          </span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span>{new Date(board.updatedAt).toLocaleDateString()}</span>
                     </div>
@@ -358,17 +421,58 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
 
                   <div className="flex items-center justify-between gap-2 pt-4 mt-4 border-t border-slate-100 dark:border-slate-800">
                     <button
-                      onClick={() => onSelectBoard(board)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white transition-colors whitespace-nowrap shrink-0"
+                      onClick={() => runOrUnlock('Open Workspace', () => onSelectBoard(board))}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                        isEffectivelyLocked
+                          ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                          : 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white'
+                      }`}
                     >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      {isActive ? 'Open Canvas' : 'Open'}
+                      {isEffectivelyLocked ? (
+                        <>
+                          <Lock className="w-3.5 h-3.5" />
+                          Unlock
+                        </>
+                      ) : (
+                        <>
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          {isActive ? 'Open Canvas' : 'Open'}
+                        </>
+                      )}
                     </button>
 
                     <div className="flex items-center gap-1">
+                      {isConfiguredLocked && !isEffectivelyLocked && (
+                        <button
+                          onClick={() => onQuickRelockBoard(board)}
+                          title="Re-lock workspace now"
+                          className="p-1.5 rounded-lg text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/30 transition-colors"
+                        >
+                          <Lock className="w-4 h-4" />
+                        </button>
+                      )}
+                      <button
+                        onClick={() =>
+                          runOrUnlock('Manage Privacy & Lock', () => onOpenLockSetup(board))
+                        }
+                        title={
+                          isConfiguredLocked
+                            ? 'Workspace privacy & lock settings'
+                            : 'Lock workspace or blur photos'
+                        }
+                        className={`p-1.5 rounded-lg transition-colors ${
+                          isConfiguredLocked || isBlurOn
+                            ? 'text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/30'
+                            : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Shield className="w-4 h-4" />
+                      </button>
                       {board.kind === 'shared' && board.inviteCode && (
                         <button
-                          onClick={() => handleShareCode(board)}
+                          onClick={() =>
+                            runOrUnlock('Copy Invite Code', () => handleShareCode(board))
+                          }
                           title="Copy invite code & link"
                           className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                         >
@@ -377,7 +481,9 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
                       )}
                       {board.kind === 'personal' && (
                         <button
-                          onClick={() => onPromoteToShared(board)}
+                          onClick={() =>
+                            runOrUnlock('Publish as Shared Live', () => onPromoteToShared(board))
+                          }
                           title="Publish as Shared Live Board (get 6-char invite code for Mobile sync)"
                           className="p-1.5 rounded-lg text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 transition-colors"
                         >
@@ -385,21 +491,32 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
                         </button>
                       )}
                       <button
-                        onClick={() => onDuplicateBoard(board)}
+                        onClick={() =>
+                          runOrUnlock('Duplicate Workspace', () => onDuplicateBoard(board))
+                        }
                         title="Duplicate as personal board"
                         className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                       >
                         <Copy className="w-4 h-4" />
                       </button>
                       <button
-                        onClick={() => handleExportBoardJson(board)}
+                        onClick={() =>
+                          runOrUnlock('Export JSON', () => handleExportBoardJson(board))
+                        }
                         title="Export LinkDraw JSON"
                         className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                       >
                         <Download className="w-4 h-4" />
                       </button>
                       <button
-                        onClick={() => onDeleteOrLeaveBoard(board)}
+                        onClick={() =>
+                          runOrUnlock(
+                            board.kind === 'shared' && !isOwner
+                              ? 'Leave Workspace'
+                              : 'Delete Workspace',
+                            () => onDeleteOrLeaveBoard(board)
+                          )
+                        }
                         title={board.kind === 'shared' && !isOwner ? 'Leave board' : 'Delete board'}
                         className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
                       >

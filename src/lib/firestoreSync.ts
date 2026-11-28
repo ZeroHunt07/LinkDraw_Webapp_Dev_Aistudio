@@ -28,6 +28,7 @@ import type {
   NoteRecord,
   StickyNote,
   WorkspaceBoard,
+  WorkspacePrivacyConfig,
 } from '../types/linkdraw';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
@@ -159,6 +160,9 @@ export function encodeNodePayload(node: GraphNode): Record<string, unknown> {
   if (node.mediaDuration) {
     payload.mediaDuration = String(node.mediaDuration).slice(0, 24);
   }
+  if (node.mediaBlurred) {
+    payload.mediaBlurred = true;
+  }
   if (node.chartData && Array.isArray(node.chartData.points)) {
     const cType = node.chartData.chartType;
     payload.chartData = {
@@ -286,6 +290,7 @@ export function decodeNodePayload(id: string, p: Record<string, unknown>): Graph
     ...(p.mediaDuration || p.media_duration
       ? { mediaDuration: String(p.mediaDuration ?? p.media_duration) }
       : {}),
+    ...(p.mediaBlurred === true || p.media_blurred === true ? { mediaBlurred: true } : {}),
     chartData,
     createdAt: toMillis(p.createdAtMs ?? p.createdAt ?? p.created_at),
     updatedAt: toMillis(p.updatedAtMs ?? p.updatedAt ?? p.updated_at),
@@ -1687,6 +1692,91 @@ export async function saveUserNote(uid: string, note: NoteRecord, _isNew?: boole
 
 export async function deleteUserNote(uid: string, noteId: string): Promise<void> {
   const path = `users/${uid}/notes/${noteId}`;
+  try {
+    await deleteDoc(doc(db, path));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+// --- User-Private Workspace Locks & Image Blur Preferences ---
+export function subscribeWorkspaceLocks(
+  uid: string,
+  onChange: (locksByBoardId: Record<string, WorkspacePrivacyConfig>) => void
+): Unsubscribe {
+  const path = `users/${uid}/workspace_locks`;
+  return onSnapshot(
+    collection(db, path),
+    (snap) => {
+      const map: Record<string, WorkspacePrivacyConfig> = {};
+      for (const d of snap.docs) {
+        const data = d.data();
+        const safeBoardId = String(data.boardId ?? d.id);
+        map[safeBoardId] = {
+          boardId: safeBoardId,
+          ownerId: String(data.ownerId ?? uid),
+          locked: Boolean(data.locked),
+          passcodeHash: typeof data.passcodeHash === 'string' && data.passcodeHash.length > 0 ? data.passcodeHash : null,
+          blurImages: Boolean(data.blurImages),
+          createdAt: toMillis(data.createdAt),
+          updatedAt: toMillis(data.updatedAt),
+        };
+      }
+      onChange(map);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function saveWorkspaceLockConfig(
+  uid: string,
+  boardId: string,
+  opts: {
+    locked: boolean;
+    passcodeHash: string | null;
+    blurImages: boolean;
+  }
+): Promise<void> {
+  const safeBoardId = sanitizeElementId(boardId, 'board');
+  const path = `users/${uid}/workspace_locks/${safeBoardId}`;
+  const docRef = doc(db, path);
+  let opType: OperationType = OperationType.WRITE;
+  try {
+    opType = OperationType.GET;
+    const existingSnap = await getDoc(docRef);
+    const cleanHash =
+      typeof opts.passcodeHash === 'string' && opts.passcodeHash.trim().length > 0
+        ? opts.passcodeHash.trim().slice(0, 256)
+        : null;
+
+    if (!existingSnap.exists()) {
+      opType = OperationType.CREATE;
+      await setDoc(docRef, {
+        ownerId: uid,
+        boardId: safeBoardId,
+        locked: Boolean(opts.locked),
+        passcodeHash: cleanHash,
+        blurImages: Boolean(opts.blurImages),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      opType = OperationType.UPDATE;
+      await updateDoc(docRef, {
+        locked: Boolean(opts.locked),
+        passcodeHash: cleanHash,
+        blurImages: Boolean(opts.blurImages),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, opType, path);
+  }
+}
+
+export async function deleteWorkspaceLockConfig(uid: string, boardId: string): Promise<void> {
+  const safeBoardId = sanitizeElementId(boardId, 'board');
+  const path = `users/${uid}/workspace_locks/${safeBoardId}`;
   try {
     await deleteDoc(doc(db, path));
   } catch (err) {

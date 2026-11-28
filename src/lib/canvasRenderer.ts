@@ -3176,7 +3176,12 @@ export function drawMediaNodeContent(
   ctx: CanvasRenderingContext2D,
   node: GraphNode,
   theme: ThemeMode,
-  onMediaReady?: () => void
+  onMediaReady?: () => void,
+  blurOptions?: {
+    blurAllImages?: boolean;
+    revealedNodeIds?: Set<string>;
+    isExport?: boolean;
+  }
 ) {
   if (node.shape !== 'image' && node.shape !== 'video') return;
   const x0 = node.x - node.w / 2;
@@ -3198,6 +3203,9 @@ export function drawMediaNodeContent(
   const parsedVideo = isVideo ? parseEmbedVideoUrl(node.mediaUrl) : null;
   const imageSrc = isVideo ? (node.mediaPoster || parsedVideo?.posterUrl || '') : (node.mediaUrl || '');
   const imgState = getCachedCanvasImage(imageSrc, onMediaReady);
+  const isTemporarilyRevealed = Boolean(blurOptions?.revealedNodeIds?.has(node.id));
+  const shouldBlur =
+    !isTemporarilyRevealed && Boolean(node.mediaBlurred || blurOptions?.blurAllImages);
 
   // Background fill inside media region
   ctx.fillStyle = isVideo
@@ -3220,18 +3228,73 @@ export function drawMediaNodeContent(
     ctx.rect(mediaX - 1, mediaY - 1, mediaW + 2, mediaH + 2);
     ctx.clip();
 
-    if (fit === 'contain') {
+    const supportsFilter = 'filter' in ctx;
+    if (shouldBlur && supportsFilter) {
+      ctx.filter = 'blur(22px)';
+    }
+
+    const bleed = shouldBlur && supportsFilter ? 20 : 0;
+    if (fit === 'contain' && !shouldBlur) {
       const scale = Math.min(mediaW / iw, mediaH / ih);
       const dw = iw * scale;
       const dh = ih * scale;
       ctx.drawImage(img, mediaX + (mediaW - dw) / 2, mediaY + (mediaH - dh) / 2, dw, dh);
     } else {
-      const scale = Math.max(mediaW / iw, mediaH / ih);
+      const scale = Math.max((mediaW + bleed * 2) / iw, (mediaH + bleed * 2) / ih);
       const dw = iw * scale;
       const dh = ih * scale;
       ctx.drawImage(img, mediaX + (mediaW - dw) / 2, mediaY + (mediaH - dh) / 2, dw, dh);
     }
     ctx.restore();
+
+    if (shouldBlur) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(mediaX - 1, mediaY - 1, mediaW + 2, mediaH + 2);
+      ctx.clip();
+      ctx.fillStyle = supportsFilter ? 'rgba(15, 23, 42, 0.42)' : 'rgba(15, 23, 42, 0.88)';
+      ctx.fillRect(mediaX - 2, mediaY - 2, mediaW + 4, mediaH + 4);
+
+      if (!isVideo) {
+        const badgeCy = mediaY + mediaH / 2 - (mediaH >= 96 ? 10 : 0);
+        const badgeR = Math.max(12, Math.min(18, Math.min(mediaW, mediaH) * 0.16));
+        ctx.beginPath();
+        ctx.arc(node.x, badgeCy, badgeR, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        // Eye-off glyph inside badge
+        const er = badgeR * 0.52;
+        ctx.beginPath();
+        ctx.moveTo(node.x - er, badgeCy);
+        ctx.quadraticCurveTo(node.x, badgeCy - er * 0.85, node.x + er, badgeCy);
+        ctx.quadraticCurveTo(node.x, badgeCy + er * 0.85, node.x - er, badgeCy);
+        ctx.strokeStyle = '#f8fafc';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(node.x - er * 0.85, badgeCy + er * 0.75);
+        ctx.lineTo(node.x + er * 0.85, badgeCy - er * 0.75);
+        ctx.stroke();
+
+        if (mediaH >= 86) {
+          ctx.fillStyle = '#f8fafc';
+          ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.fillText(
+            blurOptions?.isExport ? 'Image Blurred' : 'Blurred · Click Peek to View',
+            node.x,
+            badgeCy + badgeR + 6,
+            mediaW - 16
+          );
+        }
+      }
+      ctx.restore();
+    }
   } else {
     // Placeholder graphic
     const cy = mediaY + mediaH / 2 - (isVideo ? 6 : 4);
@@ -3350,7 +3413,8 @@ export function drawMediaNodeContent(
 export function renderGraphSnapshotToContext(
   ctx: CanvasRenderingContext2D,
   g: GraphDocument,
-  theme: ThemeMode
+  theme: ThemeMode,
+  blurAllImages = false
 ) {
   const layerVisible = new Map(g.layers.map((l) => [l.name, l.visible]));
   const { hiddenNodes } = computeMindmapVisibility(g.nodes, g.edges);
@@ -3443,7 +3507,7 @@ export function renderGraphSnapshotToContext(
       Boolean(node.chartData && node.chartData.points.length > 0);
 
     if (node.shape === 'image' || node.shape === 'video') {
-      drawMediaNodeContent(ctx, node, theme);
+      drawMediaNodeContent(ctx, node, theme, undefined, { blurAllImages, isExport: true });
     } else if (node.shape === 'table' && node.tableData) {
       drawTableContent(ctx, node, theme);
     } else if (!isDynamicChart) {

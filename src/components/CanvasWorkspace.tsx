@@ -37,6 +37,7 @@ import {
   Rows3,
   Search,
   Shapes,
+  Shield,
   SlidersHorizontal,
   Smile,
   Spline,
@@ -138,6 +139,11 @@ interface CanvasWorkspaceProps {
   onInspectSticky: (sticky: StickyNote) => void;
   onOpenComments: () => void;
   onOpenCollaborators: () => void;
+  blurAllImages?: boolean;
+  hasWorkspaceLock?: boolean;
+  onToggleBlurAllImages?: () => void;
+  onLockWorkspaceNow?: () => void;
+  onOpenWorkspaceLockSetup?: () => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -317,6 +323,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   onInspectSticky,
   onOpenComments,
   onOpenCollaborators,
+  blurAllImages = false,
+  hasWorkspaceLock = false,
+  onToggleBlurAllImages,
+  onLockWorkspaceNow,
+  onOpenWorkspaceLockSetup,
   onNotify,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -343,6 +354,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   } | null>(null);
   const [playingVideoNodeId, setPlayingVideoNodeId] = useState<string | null>(null);
   const [playingVideoSrc, setPlayingVideoSrc] = useState<string>('');
+  const [revealedImageNodeIds, setRevealedImageNodeIds] = useState<Set<string>>(() => new Set());
+  const blurAllImagesRef = useRef(Boolean(blurAllImages));
+  blurAllImagesRef.current = Boolean(blurAllImages);
+  const revealedImageNodeIdsRef = useRef<Set<string>>(revealedImageNodeIds);
+  revealedImageNodeIdsRef.current = revealedImageNodeIds;
+
+  useEffect(() => {
+    setRevealedImageNodeIds(new Set());
+  }, [board.id, blurAllImages]);
   const [searchQuery, setSearchQuery] = useState('');
   const [showSearch, setShowSearch] = useState(false);
   const [searchTypeFilter, setSearchTypeFilter] = useState<'all' | 'nodes' | 'stickies'>('all');
@@ -1074,6 +1094,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         printWhiteBackground: pdfWhiteBg,
         theme,
         includeSummaryPage: pdfIncludeSummary,
+        blurAllImages: Boolean(blurAllImages),
       });
       setShowPdfMenu(false);
       onNotify?.(`Exported PDF report "${filename}".`);
@@ -2487,7 +2508,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               Boolean(node.chartData && node.chartData.points.length > 0);
 
             if (node.shape === 'image' || node.shape === 'video') {
-              drawMediaNodeContent(ctx, node, theme);
+              drawMediaNodeContent(ctx, node, theme, undefined, {
+                blurAllImages: blurAllImagesRef.current,
+                revealedNodeIds: revealedImageNodeIdsRef.current,
+              });
             } else if (node.shape === 'table' && node.tableData) {
               drawTableContent(ctx, node, theme);
             } else if (!isDynamicChart) {
@@ -3393,6 +3417,79 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           >
             Legend
           </button>
+
+          {(onToggleBlurAllImages || onOpenWorkspaceLockSetup || onLockWorkspaceNow) && (
+            <>
+              <div className="w-px h-4 bg-slate-200 dark:bg-slate-700 mx-0.5" />
+              {onToggleBlurAllImages && (
+                <button
+                  type="button"
+                  onClick={onToggleBlurAllImages}
+                  title={
+                    blurAllImages
+                      ? 'Disable workspace-wide photo blur'
+                      : 'Blur all images & video thumbnails in this workspace'
+                  }
+                  className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    blurAllImages
+                      ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {blurAllImages ? (
+                    <EyeOff className="w-3.5 h-3.5" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {blurAllImages ? 'Photos Blurred' : 'Blur Photos'}
+                  </span>
+                </button>
+              )}
+
+              {hasWorkspaceLock ? (
+                <div className="inline-flex items-center gap-0.5">
+                  {onLockWorkspaceNow && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRevealedImageNodeIds(new Set());
+                        setPlayingVideoNodeId(null);
+                        onLockWorkspaceNow();
+                      }}
+                      title="Lock workspace now"
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Lock</span>
+                    </button>
+                  )}
+                  {onOpenWorkspaceLockSetup && (
+                    <button
+                      type="button"
+                      onClick={onOpenWorkspaceLockSetup}
+                      title="Manage workspace lock & passcode"
+                      className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                    >
+                      <Shield className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              ) : (
+                onOpenWorkspaceLockSetup && (
+                  <button
+                    type="button"
+                    onClick={onOpenWorkspaceLockSetup}
+                    title="Set workspace lock & privacy controls"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Lock</span>
+                  </button>
+                )
+              )}
+            </>
+          )}
 
           {board.kind === 'shared' && (
             <>
@@ -4332,6 +4429,90 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                     : 'Edit Chart Data'}
                 </span>
               </button>
+
+              {(firstSelectedNode.shape === 'image' || firstSelectedNode.shape === 'video') && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextBlur = !firstSelectedNode.mediaBlurred;
+                      const g = liveGraphRef.current;
+                      const now = Date.now();
+                      const next: GraphDocument = {
+                        ...g,
+                        nodes: g.nodes.map((n) =>
+                          n.id === firstSelectedNode.id
+                            ? { ...n, mediaBlurred: nextBlur, updatedAt: now }
+                            : n
+                        ),
+                      };
+                      liveGraphRef.current = next;
+                      onCommitGraph(next, true);
+                      if (nextBlur) {
+                        setRevealedImageNodeIds((prev) => {
+                          if (!prev.has(firstSelectedNode.id)) return prev;
+                          const copy = new Set(prev);
+                          copy.delete(firstSelectedNode.id);
+                          return copy;
+                        });
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-medium whitespace-nowrap shrink-0 ${
+                      firstSelectedNode.mediaBlurred
+                        ? 'bg-amber-100 dark:bg-amber-950/50 border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300'
+                        : 'border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                    title="Toggle persistent privacy blur on this media item"
+                  >
+                    {firstSelectedNode.mediaBlurred ? (
+                      <>
+                        <Eye className="w-3 h-3" />
+                        <span>Unblur</span>
+                      </>
+                    ) : (
+                      <>
+                        <EyeOff className="w-3 h-3" />
+                        <span>Blur</span>
+                      </>
+                    )}
+                  </button>
+
+                  {(blurAllImages || firstSelectedNode.mediaBlurred) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRevealedImageNodeIds((prev) => {
+                          const copy = new Set(prev);
+                          if (copy.has(firstSelectedNode.id)) {
+                            copy.delete(firstSelectedNode.id);
+                          } else {
+                            copy.add(firstSelectedNode.id);
+                          }
+                          return copy;
+                        });
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-medium whitespace-nowrap shrink-0 ${
+                        revealedImageNodeIds.has(firstSelectedNode.id)
+                          ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                          : 'border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                      title="Temporarily reveal or re-hide this blurred item for this session"
+                    >
+                      {revealedImageNodeIds.has(firstSelectedNode.id) ? (
+                        <>
+                          <EyeOff className="w-3 h-3" />
+                          <span>Hide</span>
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="w-3 h-3" />
+                          <span>Peek</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </>
+              )}
 
               {firstSelectedNode.shape === 'video' && firstSelectedNode.mediaUrl && (
                 <button
