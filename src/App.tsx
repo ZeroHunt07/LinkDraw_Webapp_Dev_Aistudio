@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Analytics } from '@vercel/analytics/react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Calculator,
@@ -1845,6 +1846,9 @@ function LinkDrawApp() {
           {toast}
         </div>
       )}
+
+      {/* Vercel Web Analytics */}
+      <Analytics />
     </div>
   );
 }
