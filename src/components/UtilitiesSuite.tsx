@@ -3,19 +3,27 @@ import {
   Activity,
   AlertCircle,
   Check,
+  CheckCircle2,
   Clock,
   Cloud,
   Copy,
   Download,
+  ExternalLink,
   GitBranch,
+  Globe,
   Grid,
+  KeyRound,
   Loader2,
   LogOut,
   Network,
   Play,
   Radar,
+  RefreshCw,
   Save,
   ScanSearch,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Table2,
   X,
@@ -51,12 +59,20 @@ import {
 } from '../lib/algorithms';
 import { computeLayoutPositions, type LayoutName } from '../lib/layouts';
 import {
+  detectOsintIndicatorType,
   ENTITY_STYLES,
   extractOsintEntities,
-  resolveDomainToIpLive,
-  runOsintEnrichment,
+  fetchOsintProviders,
+  isSafeExternalUrl,
+  OSINT_LOOKUP_SUPPORTED_TYPES,
+  runMultiServiceOsintLookup,
+  runOsintStructuralDerivation,
   scanGraphForEntities,
   type OsintEntity,
+  type OsintIndicatorType,
+  type OsintLookupResponse,
+  type OsintProviderInfo,
+  type OsintRiskLevel,
 } from '../lib/osint';
 import { evaluateSheetCell, type SheetGrid } from '../lib/formulaEngine';
 import {
@@ -68,7 +84,11 @@ import {
   triggerFileDownload,
 } from '../lib/exportEngine';
 import { makeSafeId } from '../lib/firestoreSync';
-import { assistFormulasWithAi } from '../lib/aiClient';
+import {
+  assistFormulasWithAi,
+  assistOsintWithAi,
+  type OsintAssistResponse,
+} from '../lib/aiClient';
 import { firebaseProjectId, firestoreDatabaseId } from '../lib/firebase';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -97,6 +117,7 @@ interface UtilitiesSuiteProps {
   onUpdateGraph: (next: GraphDocument, recordUndo?: boolean) => void;
   onHighlightElements: (nodeIds: string[], edgeIds: string[]) => void;
   onFocusNodeOrEdge: (targetId: string, kind: 'node' | 'edge') => void;
+  pendingOsintSeed?: { text: string; sourceLabel?: string; ts: number } | null;
   onSignOut: () => void;
   onNotify: (msg: string) => void;
 }
@@ -140,6 +161,7 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
   onUpdateGraph,
   onHighlightElements,
   onFocusNodeOrEdge,
+  pendingOsintSeed,
   onSignOut,
   onNotify,
 }) => {
@@ -153,7 +175,25 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
   // OSINT state
   const [osintInput, setOsintInput] = useState('');
   const [osintEntities, setOsintEntities] = useState<OsintEntity[]>([]);
-  const [enriching, setEnriching] = useState(false);
+  const [osintProviders, setOsintProviders] = useState<OsintProviderInfo[]>([]);
+  const [providersLoading, setProvidersLoading] = useState(false);
+  const [providersError, setProvidersError] = useState<string | null>(null);
+  const [selectedProviderIds, setSelectedProviderIds] = useState<string[]>([]);
+  const [providersInitialized, setProvidersInitialized] = useState(false);
+  const [lookupValue, setLookupValue] = useState('');
+  const [lookupType, setLookupType] = useState<'auto' | OsintIndicatorType>('auto');
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [activeLookupResult, setActiveLookupResult] = useState<OsintLookupResponse | null>(null);
+  const [investigatingEntityId, setInvestigatingEntityId] = useState<string | null>(null);
+  const [providerFilterMode, setProviderFilterMode] = useState<
+    'all' | 'free' | 'keyed' | 'active'
+  >('all');
+  const [aiOsintPrompt, setAiOsintPrompt] = useState('');
+  const [aiOsintLoading, setAiOsintLoading] = useState(false);
+  const [aiOsintError, setAiOsintError] = useState<string | null>(null);
+  const [aiOsintResult, setAiOsintResult] = useState<OsintAssistResponse | null>(null);
+  const lastSeedTsRef = useRef<number>(0);
 
   // Formula Data Sheet state (persisted per workspace & page in Firestore)
   const resolvedSheetKey = worksheetKey || `${boardId}::${pageId}`;
@@ -663,6 +703,41 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
   };
 
   // OSINT Handlers
+  const loadOsintProviders = useCallback(async (forceRefresh = false) => {
+    setProvidersLoading(true);
+    setProvidersError(null);
+    try {
+      const list = await fetchOsintProviders();
+      setOsintProviders(list);
+      if (!providersInitialized || forceRefresh) {
+        const activeIds = list.filter((p) => p.configured).map((p) => p.id);
+        setSelectedProviderIds(activeIds);
+        setProvidersInitialized(true);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load OSINT intelligence services.';
+      setProvidersError(msg);
+    } finally {
+      setProvidersLoading(false);
+    }
+  }, [providersInitialized]);
+
+  useEffect(() => {
+    if (
+      (activeSubTab === 'osint' || activeSubTab === 'settings') &&
+      !providersInitialized &&
+      !providersLoading
+    ) {
+      void loadOsintProviders();
+    }
+  }, [activeSubTab, providersInitialized, providersLoading, loadOsintProviders]);
+
+  const toggleProviderSelection = (providerId: string) => {
+    setSelectedProviderIds((prev) =>
+      prev.includes(providerId) ? prev.filter((id) => id !== providerId) : [...prev, providerId]
+    );
+  };
+
   const handleExtractFromText = () => {
     const extracted = extractOsintEntities(osintInput);
     setOsintEntities(extracted);
@@ -675,99 +750,309 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
     onNotify(`Scanned graph: found ${extracted.length} indicator(s).`);
   };
 
-  const handleEnrichEntity = async (entity: OsintEntity) => {
-    setEnriching(true);
+  const riskBadgeStyle = (risk: OsintRiskLevel): { label: string; className: string } => {
+    if (risk === 'high') {
+      return {
+        label: 'High Risk',
+        className:
+          'bg-red-100 text-red-800 border-red-200 dark:bg-red-950/60 dark:text-red-300 dark:border-red-900',
+      };
+    }
+    if (risk === 'medium') {
+      return {
+        label: 'Medium Risk',
+        className:
+          'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-900',
+      };
+    }
+    if (risk === 'low') {
+      return {
+        label: 'Low Risk',
+        className:
+          'bg-sky-100 text-sky-800 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-900',
+      };
+    }
+    if (risk === 'clean') {
+      return {
+        label: 'Clean',
+        className:
+          'bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-900',
+      };
+    }
+    return {
+      label: 'Informational',
+      className:
+        'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+    };
+  };
+
+  const executeMultiLookup = async (
+    indicatorType: OsintIndicatorType,
+    rawValue: string,
+    parentEntity?: OsintEntity
+  ) => {
+    setLookupError(null);
+    setLookupLoading(true);
+    if (parentEntity) setInvestigatingEntityId(parentEntity.id);
     try {
-      const tr = runOsintEnrichment(entity);
-      let extra: OsintEntity[] = [];
-      if (entity.type === 'domain') {
-        const ips = await resolveDomainToIpLive(entity.value);
-        extra = ips.map((ip, i) => ({
-          id: `dns_${Date.now()}_${i}`,
-          type: 'ipv4',
-          value: ip,
-          sourceNodeId: entity.sourceNodeId,
-        }));
-      }
-      const merged = [...osintEntities];
-      for (const item of [...tr.derivedEntities, ...extra]) {
-        if (!merged.some((m) => m.type === item.type && m.value === item.value)) {
-          merged.push(item);
+      const providerFilter =
+        selectedProviderIds.length > 0 ? selectedProviderIds : undefined;
+      const response = await runMultiServiceOsintLookup(
+        indicatorType,
+        rawValue,
+        providerFilter
+      );
+      setActiveLookupResult(response);
+
+      const summaryMeta: Record<string, string> = {
+        risk_level: response.aggregateRisk,
+        checked_at: response.checkedAt,
+      };
+      for (const r of response.results) {
+        if (r.status === 'ok') {
+          summaryMeta[`osint_${r.providerId}`] = r.summary.slice(0, 140);
         }
       }
-      setOsintEntities(merged);
-      onNotify(`Enriched ${entity.value}: +${tr.derivedEntities.length + extra.length} entities.`);
+
+      const canonicalValue = response.indicator.value;
+      const canonicalType = response.indicator.type;
+      const structural = runOsintStructuralDerivation({
+        id: parentEntity?.id ?? `root_${Date.now()}`,
+        type: canonicalType,
+        value: canonicalValue,
+        sourceNodeId: parentEntity?.sourceNodeId,
+      });
+
+      const discoveredItems: OsintEntity[] = [
+        ...response.discoveredEntities.map((d, idx) => ({
+          id: `osint_api_${Date.now()}_${idx}`,
+          type: d.type,
+          value: d.value,
+          parentValue: canonicalValue,
+          relationLabel: d.relation,
+          metadata: {
+            discovered_from: canonicalValue,
+            relation: d.relation,
+            checked_at: response.checkedAt,
+          },
+        })),
+        ...structural.derivedEntities.map((d) => ({
+          ...d,
+          sourceNodeId: undefined,
+          parentValue: canonicalValue,
+        })),
+      ];
+
+      let addedCount = 0;
+      setOsintEntities((prev) => {
+        const next = [...prev];
+        const existingIdx = next.findIndex(
+          (item) =>
+            item.type === canonicalType &&
+            item.value.toLowerCase() === canonicalValue.toLowerCase()
+        );
+        if (existingIdx >= 0) {
+          next[existingIdx] = {
+            ...next[existingIdx],
+            riskLevel: response.aggregateRisk,
+            metadata: {
+              ...(next[existingIdx].metadata ?? {}),
+              ...summaryMeta,
+            },
+          };
+        } else {
+          next.unshift({
+            id: `osint_root_${Date.now()}`,
+            type: canonicalType,
+            value: canonicalValue,
+            sourceNodeId: parentEntity?.sourceNodeId,
+            riskLevel: response.aggregateRisk,
+            metadata: summaryMeta,
+          });
+        }
+
+        for (const item of discoveredItems) {
+          const dup = next.some(
+            (m) =>
+              m.type === item.type &&
+              m.value.toLowerCase() === item.value.toLowerCase()
+          );
+          if (!dup) {
+            next.push(item);
+            addedCount += 1;
+          }
+        }
+        return next;
+      });
+
+      const okProviders = response.results.filter((r) => r.status === 'ok').length;
+      onNotify(
+        `Investigated ${canonicalValue}: ${okProviders} service(s) responded, +${addedCount} discovered indicator(s).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'OSINT lookup failed.';
+      setLookupError(msg);
+      onNotify(msg);
     } finally {
-      setEnriching(false);
+      setLookupLoading(false);
+      setInvestigatingEntityId(null);
     }
   };
 
-  const spawnEntitiesToCanvas = () => {
-    if (osintEntities.length === 0) return;
-    const now = Date.now();
-    const newNodes: GraphNode[] = [];
-    const newEdges: GraphEdge[] = [];
-    const existingByText = new Map(graph.nodes.map((n) => [n.text.toLowerCase(), n]));
+  const handleDirectLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = lookupValue.trim();
+    if (!trimmed) {
+      setLookupError('Enter an IPv4 address, CIDR subnet, domain, URL, email, or SHA-256 hash.');
+      return;
+    }
+    const resolvedType =
+      lookupType === 'auto' ? detectOsintIndicatorType(trimmed) : lookupType;
+    if (!resolvedType) {
+      setLookupError(
+        'Could not auto-detect indicator format. Select a specific indicator type or enter a valid IPv4, CIDR, domain, https:// URL, email, or SHA-256 hash.'
+      );
+      return;
+    }
+    await executeMultiLookup(resolvedType, trimmed);
+  };
 
-    osintEntities.forEach((ent, idx) => {
-      const existing = existingByText.get(ent.value.toLowerCase());
-      if (existing) {
-        if (ent.sourceNodeId && ent.sourceNodeId !== existing.id) {
-          newEdges.push({
-            id: makeSafeId('oe'),
-            a: ent.sourceNodeId,
-            b: existing.id,
-            label: ent.type.toUpperCase(),
-            color: '#475569',
-            width: 1.8,
-            arrow: 'forward',
-            type: 'curved',
-            lineStyle: 'solid',
-            weight: 1,
-            layer: 'Data',
-            createdAt: now,
-            updatedAt: now,
-          });
+  const handleInvestigateEntity = async (entity: OsintEntity) => {
+    if (!OSINT_LOOKUP_SUPPORTED_TYPES.has(entity.type)) {
+      onNotify(
+        `${ENTITY_STYLES[entity.type].label} requires an external specialized service or manual verification.`
+      );
+      return;
+    }
+    setLookupValue(entity.value);
+    setLookupType(entity.type as OsintIndicatorType);
+    await executeMultiLookup(entity.type as OsintIndicatorType, entity.value, entity);
+  };
+
+  useEffect(() => {
+    if (!pendingOsintSeed || pendingOsintSeed.ts <= lastSeedTsRef.current) return;
+    lastSeedTsRef.current = pendingOsintSeed.ts;
+    const text = pendingOsintSeed.text.trim();
+    if (!text) return;
+    setOsintInput(text);
+    const extracted = extractOsintEntities(text);
+    if (extracted.length > 0) {
+      setOsintEntities((prev) => {
+        const next = [...prev];
+        for (const ent of extracted) {
+          if (
+            !next.some(
+              (m) => m.type === ent.type && m.value.toLowerCase() === ent.value.toLowerCase()
+            )
+          ) {
+            next.push(ent);
+          }
         }
-        return;
+        return next;
+      });
+      const firstLookupable = extracted.find((e) => OSINT_LOOKUP_SUPPORTED_TYPES.has(e.type));
+      if (firstLookupable) {
+        setLookupValue(firstLookupable.value);
+        setLookupType(firstLookupable.type as OsintIndicatorType);
       }
+    }
+    setAiOsintResult(null);
+    onNotify(
+      `Loaded ${extracted.length} indicator(s) from ${pendingOsintSeed.sourceLabel || 'Photo OCR'} into OSINT Lab.`
+    );
+  }, [pendingOsintSeed, onNotify]);
 
-      const style = ENTITY_STYLES[ent.type];
-      const angle = (2 * Math.PI * idx) / Math.max(1, osintEntities.length);
-      const radius = 190 + (idx % 3) * 45;
-      const srcNode = ent.sourceNodeId ? graph.nodes.find((n) => n.id === ent.sourceNodeId) : null;
-      const cx = srcNode?.x ?? 0;
-      const cy = srcNode?.y ?? 0;
-      const nid = makeSafeId('os');
-      newNodes.push({
+  const handleRunAiOsint = async (presetQuestion?: string) => {
+    const question = (presetQuestion ?? aiOsintPrompt).trim();
+    if (
+      !question &&
+      !osintInput.trim() &&
+      !activeLookupResult &&
+      !lookupValue.trim()
+    ) {
+      setAiOsintError(
+        'Run a multi-service lookup, paste text/indicators below, or type an investigation question first.'
+      );
+      return;
+    }
+    setAiOsintError(null);
+    setAiOsintLoading(true);
+    try {
+      const detectedFromInput =
+        !activeLookupResult && lookupValue.trim()
+          ? (() => {
+              const t =
+                lookupType === 'auto'
+                  ? detectOsintIndicatorType(lookupValue.trim())
+                  : lookupType;
+              return t ? { type: t, value: lookupValue.trim() } : null;
+            })()
+          : null;
+
+      const resp = await assistOsintWithAi({
+        question:
+          question ||
+          'Correlate findings across services, evaluate threat indicators, and propose next lookup pivots & search queries.',
+        extractedText: osintInput.trim().slice(0, 8000),
+        indicator: activeLookupResult?.indicator ?? detectedFromInput,
+        providerResults: activeLookupResult?.results ?? [],
+        graphNodes: graph.nodes.map((n) => n.text).filter(Boolean).slice(0, 40),
+      });
+      setAiOsintResult(resp);
+      onNotify('AI OSINT analysis & next-step pivots ready.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI OSINT request failed.';
+      setAiOsintError(msg);
+    } finally {
+      setAiOsintLoading(false);
+    }
+  };
+
+  const handleSpawnAiOsintNodes = () => {
+    if (!aiOsintResult || aiOsintResult.suggestedNodes.length === 0) return;
+    const now = Date.now();
+    const existingByText = new Map(graph.nodes.map((n) => [n.text.toLowerCase(), n]));
+    const anchor = activeLookupResult
+      ? existingByText.get(activeLookupResult.indicator.value.toLowerCase())
+      : undefined;
+    const cx = anchor?.x ?? 0;
+    const cy = anchor?.y ?? 0;
+    const createdNodes: GraphNode[] = [];
+    const createdEdges: GraphEdge[] = [];
+
+    aiOsintResult.suggestedNodes.forEach((spec, idx) => {
+      if (existingByText.has(spec.label.toLowerCase())) return;
+      const angle = (2 * Math.PI * idx) / Math.max(1, aiOsintResult.suggestedNodes.length);
+      const radius = 210 + (idx % 2) * 45;
+      const nid = makeSafeId('aios');
+      createdNodes.push({
         id: nid,
         x: Math.round(cx + Math.cos(angle) * radius),
         y: Math.round(cy + Math.sin(angle) * radius),
-        w: Math.max(156, Math.min(240, ent.value.length * 8 + 48)),
-        h: 58,
-        text: ent.value,
-        shape: style.shape,
-        color: style.color,
-        icon: style.icon,
+        w: Math.max(165, Math.min(250, spec.label.length * 7 + 44)),
+        h: 60,
+        text: spec.label,
+        shape: (spec.shape || 'rounded') as GraphNode['shape'],
+        color: '#e0e7ff',
+        icon: '🤖',
         iconPosition: 'left',
-        tags: ['osint', ent.type],
-        metadata: { indicator_type: style.label, timestamp: new Date().toISOString() },
+        tags: Array.from(new Set(['osint', 'ai-lead', ...(spec.tags ?? [])])).slice(0, 6),
+        metadata: { ai_reason: spec.reason },
         layer: 'Data',
         createdAt: now,
         updatedAt: now,
       });
-
-      if (ent.sourceNodeId) {
-        newEdges.push({
-          id: makeSafeId('oe'),
-          a: ent.sourceNodeId,
+      if (anchor) {
+        createdEdges.push({
+          id: makeSafeId('e'),
+          a: anchor.id,
           b: nid,
-          label: ent.type.toUpperCase(),
-          color: '#dc2626',
-          width: 1.8,
+          label: 'AI LEAD',
+          color: '#6366f1',
+          width: 1.6,
           arrow: 'forward',
           type: 'curved',
-          lineStyle: 'solid',
+          lineStyle: 'dashed',
           weight: 1,
           layer: 'Data',
           createdAt: now,
@@ -776,20 +1061,157 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
       }
     });
 
-    if (newNodes.length === 0 && newEdges.length === 0) {
-      onNotify('All detected indicators are already on canvas.');
+    if (createdNodes.length === 0) {
+      onNotify('All suggested AI lead nodes are already on this page.');
       return;
     }
 
     onUpdateGraph(
       {
         ...graph,
-        nodes: [...graph.nodes, ...newNodes],
+        nodes: [...graph.nodes, ...createdNodes],
+        edges: [...graph.edges, ...createdEdges],
+      },
+      true
+    );
+    onHighlightElements(
+      createdNodes.map((n) => n.id),
+      createdEdges.map((e) => e.id)
+    );
+    onNotify(`Added ${createdNodes.length} AI OSINT lead node(s) to canvas.`);
+  };
+
+  const spawnEntitiesToCanvas = () => {
+    if (osintEntities.length === 0) return;
+    const now = Date.now();
+    const newNodes: GraphNode[] = [];
+    const newEdges: GraphEdge[] = [];
+    const existingByText = new Map(graph.nodes.map((n) => [n.text.toLowerCase(), n]));
+    const nodeIdByValue = new Map<string, string>();
+    graph.nodes.forEach((n) => nodeIdByValue.set(n.text.toLowerCase(), n.id));
+    const existingUpdatedMeta = new Map<string, Record<string, string>>();
+
+    // Pass 1: Create nodes (or register existing nodes + updated OSINT metadata)
+    osintEntities.forEach((ent, idx) => {
+      const key = ent.value.toLowerCase();
+      const existing = existingByText.get(key);
+      if (existing) {
+        nodeIdByValue.set(key, existing.id);
+        if (ent.metadata && Object.keys(ent.metadata).length > 0) {
+          existingUpdatedMeta.set(existing.id, {
+            ...(existing.metadata ?? {}),
+            ...ent.metadata,
+          });
+        }
+        return;
+      }
+
+      const style = ENTITY_STYLES[ent.type];
+      const angle = (2 * Math.PI * idx) / Math.max(1, osintEntities.length);
+      const radius = 190 + (idx % 3) * 50;
+      const anchorNode = ent.sourceNodeId
+        ? graph.nodes.find((n) => n.id === ent.sourceNodeId)
+        : ent.parentValue
+        ? existingByText.get(ent.parentValue.toLowerCase())
+        : null;
+      const cx = anchorNode?.x ?? 0;
+      const cy = anchorNode?.y ?? 0;
+      const nid = makeSafeId('os');
+      const riskColor =
+        ent.riskLevel === 'high'
+          ? '#fee2e2'
+          : ent.riskLevel === 'medium'
+          ? '#fef3c7'
+          : style.color;
+      newNodes.push({
+        id: nid,
+        x: Math.round(cx + Math.cos(angle) * radius),
+        y: Math.round(cy + Math.sin(angle) * radius),
+        w: Math.max(164, Math.min(260, ent.value.length * 8 + 48)),
+        h: 58,
+        text: ent.value,
+        shape: style.shape,
+        color: riskColor,
+        icon: style.icon,
+        iconPosition: 'left',
+        tags: [
+          'osint',
+          ent.type,
+          ...(ent.riskLevel && ent.riskLevel !== 'unknown' ? [`risk:${ent.riskLevel}`] : []),
+        ],
+        metadata: {
+          indicator_type: style.label,
+          timestamp: new Date().toISOString(),
+          ...(ent.metadata ?? {}),
+        },
+        layer: 'Data',
+        createdAt: now,
+        updatedAt: now,
+      });
+      nodeIdByValue.set(key, nid);
+    });
+
+    // Pass 2: Connect hierarchical / source edges without duplicating existing pairs
+    const existingEdgePairs = new Set(
+      graph.edges.map((e) => `${e.a}->${e.b}:${e.label || ''}`)
+    );
+    osintEntities.forEach((ent) => {
+      const targetId = nodeIdByValue.get(ent.value.toLowerCase());
+      if (!targetId) return;
+      const parentId = ent.sourceNodeId
+        ? ent.sourceNodeId
+        : ent.parentValue
+        ? nodeIdByValue.get(ent.parentValue.toLowerCase())
+        : undefined;
+      if (!parentId || parentId === targetId) return;
+
+      const label = ent.relationLabel || ent.type.toUpperCase();
+      const pairKey = `${parentId}->${targetId}:${label}`;
+      if (existingEdgePairs.has(pairKey)) return;
+      existingEdgePairs.add(pairKey);
+
+      newEdges.push({
+        id: makeSafeId('oe'),
+        a: parentId,
+        b: targetId,
+        label,
+        color: ent.riskLevel === 'high' ? '#dc2626' : '#475569',
+        width: 1.8,
+        arrow: 'forward',
+        type: 'curved',
+        lineStyle: 'solid',
+        weight: 1,
+        layer: 'Data',
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+
+    if (newNodes.length === 0 && newEdges.length === 0 && existingUpdatedMeta.size === 0) {
+      onNotify('All detected indicators are already on canvas.');
+      return;
+    }
+
+    const updatedExistingNodes =
+      existingUpdatedMeta.size > 0
+        ? graph.nodes.map((n) =>
+            existingUpdatedMeta.has(n.id)
+              ? { ...n, metadata: existingUpdatedMeta.get(n.id)!, updatedAt: now }
+              : n
+          )
+        : graph.nodes;
+
+    onUpdateGraph(
+      {
+        ...graph,
+        nodes: [...updatedExistingNodes, ...newNodes],
         edges: [...graph.edges, ...newEdges],
       },
       true
     );
-    onNotify(`Spawned ${newNodes.length} OSINT node(s) onto canvas.`);
+    onNotify(
+      `Spawned ${newNodes.length} OSINT node(s) and ${newEdges.length} link(s) onto canvas.`
+    );
   };
 
   // Export Helpers
@@ -1167,13 +1589,596 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
         {/* SUB-TAB 2: OSINT LAB */}
         {activeSubTab === 'osint' && (
           <div className="space-y-5">
+            {/* 1. Connected Third-Party OSINT Services Matrix */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Globe className="w-4 h-4 text-blue-600" />
+                    <h2 className="text-sm font-semibold">
+                      Connected Third-Party Intelligence Services
+                    </h2>
+                    <span className="px-2 py-0.5 text-[11px] font-medium rounded-md bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                      {osintProviders.filter((p) => p.configured).length} /{' '}
+                      {osintProviders.length || 30} Active
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {osintProviders.filter((p) => !p.requiresKey).length || 23} free resolvers work
+                    immediately with no key. Enable additional API-keyed threat services in{' '}
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      Settings &gt; Secrets
+                    </span>
+                    .
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedProviderIds(
+                        osintProviders.filter((p) => p.configured).map((p) => p.id)
+                      )
+                    }
+                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Select Active Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedProviderIds(osintProviders.map((p) => p.id))}
+                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    disabled={providersLoading}
+                    onClick={() => void loadOsintProviders(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${providersLoading ? 'animate-spin' : ''}`}
+                    />
+                    Refresh Services
+                  </button>
+                </div>
+              </div>
+
+              {/* Provider Filter Tabs */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: `All (${osintProviders.length || 30})` },
+                    {
+                      id: 'free',
+                      label: `Free / No Key (${osintProviders.filter((p) => !p.requiresKey).length || 23})`,
+                    },
+                    {
+                      id: 'keyed',
+                      label: `API-Keyed (${osintProviders.filter((p) => p.requiresKey).length || 7})`,
+                    },
+                    {
+                      id: 'active',
+                      label: `Active Only (${osintProviders.filter((p) => p.configured).length})`,
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setProviderFilterMode(tab.id)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                      providerFilterMode === tab.id
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {providersError && (
+                <div className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                  {providersError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[380px] overflow-y-auto pr-1">
+                {osintProviders
+                  .filter((prov) => {
+                    if (providerFilterMode === 'free') return !prov.requiresKey;
+                    if (providerFilterMode === 'keyed') return prov.requiresKey;
+                    if (providerFilterMode === 'active') return prov.configured;
+                    return true;
+                  })
+                  .map((prov) => {
+                  const selected = selectedProviderIds.includes(prov.id);
+                  return (
+                    <div
+                      key={prov.id}
+                      onClick={() => toggleProviderSelection(prov.id)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          toggleProviderSelection(prov.id);
+                        }
+                      }}
+                      className={`p-3 rounded-lg border text-left transition-colors cursor-pointer space-y-1.5 ${
+                        selected
+                          ? 'border-blue-500/70 bg-blue-50/40 dark:bg-blue-950/20'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50 opacity-80 hover:opacity-100'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={selected}
+                            onChange={() => {}}
+                            aria-label={`Include ${prov.name}`}
+                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0"
+                          />
+                          <span className="text-xs font-semibold truncate">{prov.name}</span>
+                        </div>
+                        {prov.configured ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 shrink-0">
+                            <CheckCircle2 className="w-3 h-3" />
+                            {prov.requiresKey ? 'Connected' : 'No Key'}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 shrink-0">
+                            <KeyRound className="w-3 h-3" />
+                            Key Needed
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
+                        {prov.description}
+                      </p>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[10px]">
+                        <span className="font-mono text-slate-500 dark:text-slate-400 uppercase">
+                          {prov.supportedTypes.join(' · ')}
+                        </span>
+                        {!prov.configured && prov.envVarName && (
+                          <div className="flex items-center gap-2">
+                            <code className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono">
+                              {prov.envVarName}
+                            </code>
+                            {isSafeExternalUrl(prov.docsUrl) && (
+                              <a
+                                href={prov.docsUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-0.5 text-blue-600 dark:text-blue-400 hover:underline"
+                              >
+                                Docs
+                                <ExternalLink className="w-2.5 h-2.5" />
+                              </a>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 2. Direct Multi-Service Indicator Lookup */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+              <div className="flex items-center gap-2">
+                <Search className="w-4 h-4 text-blue-600" />
+                <h2 className="text-sm font-semibold">Direct Multi-Service Indicator Lookup</h2>
+              </div>
+
+              <form onSubmit={handleDirectLookup} className="flex flex-col sm:flex-row gap-2.5">
+                <select
+                  value={lookupType}
+                  onChange={(e) =>
+                    setLookupType(e.target.value as 'auto' | OsintIndicatorType)
+                  }
+                  className="sm:w-44 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                >
+                  <option value="auto">Auto-Detect Type</option>
+                  <option value="ipv4">IPv4 Address</option>
+                  <option value="domain">Domain</option>
+                  <option value="url">URL (http/https)</option>
+                  <option value="email">Email Address</option>
+                  <option value="sha256">SHA-256 Hash</option>
+                  <option value="bitcoin">Bitcoin Wallet</option>
+                  <option value="cidr">CIDR Subnet</option>
+                </select>
+                <input
+                  type="text"
+                  value={lookupValue}
+                  onChange={(e) => setLookupValue(e.target.value)}
+                  placeholder="Enter IPv4 (8.8.8.8), domain (cloudflare.com), https:// URL, email, BTC wallet, or SHA-256..."
+                  className="flex-1 px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                />
+                <button
+                  type="submit"
+                  disabled={lookupLoading}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {lookupLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Radar className="w-3.5 h-3.5" />
+                  )}
+                  Investigate
+                </button>
+              </form>
+
+              {lookupError && (
+                <div className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                  {lookupError}
+                </div>
+              )}
+            </div>
+
+            {/* 3. Multi-Provider Intelligence Dossier */}
+            {activeLookupResult && (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {activeLookupResult.aggregateRisk === 'high' ||
+                    activeLookupResult.aggregateRisk === 'medium' ? (
+                      <ShieldAlert className="w-4 h-4 text-red-600" />
+                    ) : (
+                      <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                    )}
+                    <h2 className="text-sm font-semibold">Intelligence Dossier</h2>
+                    <span className="px-2 py-0.5 text-xs font-mono rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                      {activeLookupResult.indicator.type.toUpperCase()}:{' '}
+                      {activeLookupResult.indicator.value}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${
+                        riskBadgeStyle(activeLookupResult.aggregateRisk).className
+                      }`}
+                    >
+                      {riskBadgeStyle(activeLookupResult.aggregateRisk).label}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
+                    <span>
+                      Checked {new Date(activeLookupResult.checkedAt).toLocaleTimeString()}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveLookupResult(null)}
+                      className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                      aria-label="Close dossier"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {activeLookupResult.results.map((res) => {
+                    const risk = riskBadgeStyle(res.riskLevel);
+                    const detailEntries = Object.entries(res.details || {});
+                    return (
+                      <div
+                        key={res.providerId}
+                        className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold">{res.providerName}</span>
+                          <div className="flex items-center gap-1.5">
+                            {res.status === 'ok' ? (
+                              <span
+                                className={`px-2 py-0.5 text-[10px] font-semibold rounded border ${risk.className}`}
+                              >
+                                {risk.label}
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 text-[10px] font-medium rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 uppercase">
+                                {res.status.replace('_', ' ')}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                          {res.summary}
+                        </p>
+
+                        {detailEntries.length > 0 && (
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-2 border-t border-slate-200/80 dark:border-slate-800/80 text-[11px]">
+                            {detailEntries.map(([k, v]) => (
+                              <div key={k} className="min-w-0">
+                                <span className="text-slate-500 dark:text-slate-400 block truncate">
+                                  {k}
+                                </span>
+                                <span className="font-mono text-slate-800 dark:text-slate-200 break-all">
+                                  {String(v)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {res.discoveredEntities.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {res.discoveredEntities.slice(0, 6).map((ent, idx) => (
+                              <span
+                                key={`${ent.type}:${ent.value}:${idx}`}
+                                className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 text-blue-700 dark:text-blue-300"
+                              >
+                                {ent.relation}: {ent.value}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {isSafeExternalUrl(res.referenceUrl) && (
+                          <div className="pt-1">
+                            <a
+                              href={res.referenceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                            >
+                              View External Report
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 3b. AI OSINT Investigation Copilot */}
+            <div className="bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-900/70 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  <h2 className="text-sm font-semibold">AI OSINT Investigation Copilot</h2>
+                  {activeLookupResult && (
+                    <span className="px-2 py-0.5 text-[10px] font-medium rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                      Grounded in {activeLookupResult.indicator.value} dossier
+                    </span>
+                  )}
+                </div>
+                {aiOsintResult && (
+                  <button
+                    type="button"
+                    onClick={() => setAiOsintResult(null)}
+                    className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    title="Clear AI report"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Ask Gemini to synthesize multi-provider OSINT results, correlate infrastructure leads,
+                suggest search dorks, and propose 1-click follow-up lookups grounded in observed telemetry.
+              </p>
+
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  {
+                    label: 'Analyze Active Dossier',
+                    q: 'Synthesize the active OSINT dossier across providers, highlight anomalies or shared infrastructure, and rank the highest-value next lookups.',
+                  },
+                  {
+                    label: 'Find Pivots & Dorks',
+                    q: 'Identify concrete infrastructure pivots (domains, IPs, CIDRs, hashes) and generate targeted Google, Shodan, Censys, and GitHub search queries.',
+                  },
+                  {
+                    label: 'Triage Threat Risk',
+                    q: 'Assess defensive risk posture from all gathered telemetry and list evidence-backed findings.',
+                  },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    disabled={aiOsintLoading}
+                    onClick={() => {
+                      setAiOsintPrompt(preset.q);
+                      void handleRunAiOsint(preset.q);
+                    }}
+                    className="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/40 disabled:opacity-50"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={aiOsintPrompt}
+                  onChange={(e) => setAiOsintPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleRunAiOsint();
+                    }
+                  }}
+                  placeholder="Ask AI about active results, pasted logs, or next OSINT pivots (e.g. 'Find hosting & certificate pivots for this domain')..."
+                  className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                />
+                <button
+                  type="button"
+                  disabled={aiOsintLoading}
+                  onClick={() => void handleRunAiOsint()}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {aiOsintLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  Analyze with AI
+                </button>
+              </div>
+
+              {aiOsintError && (
+                <div className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                  {aiOsintError}
+                </div>
+              )}
+
+              {aiOsintResult && (
+                <div className="space-y-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">Executive Intelligence Brief</span>
+                      {aiOsintResult.riskAssessment && (
+                        <span className="px-2 py-0.5 text-[11px] font-medium rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                          {aiOsintResult.riskAssessment}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line">
+                      {aiOsintResult.executiveBrief}
+                    </p>
+                  </div>
+
+                  {aiOsintResult.corroboratedFindings.length > 0 && (
+                    <div className="space-y-1.5">
+                      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        Key Corroborated Findings
+                      </h3>
+                      <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-300 list-disc pl-5">
+                        {aiOsintResult.corroboratedFindings.map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {aiOsintResult.recommendedPivots.length > 0 && (
+                    <div className="space-y-2">
+                      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        Recommended Follow-Up Lookups (1-Click Investigate)
+                      </h3>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        {aiOsintResult.recommendedPivots.map((pivot, idx) => (
+                          <div
+                            key={`${pivot.indicatorType}:${pivot.value}:${idx}`}
+                            className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-start justify-between gap-2.5"
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="px-1.5 py-0.5 text-[10px] font-mono uppercase rounded bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-300">
+                                  {pivot.indicatorType}
+                                </span>
+                                <span className="text-xs font-mono font-semibold break-all">
+                                  {pivot.value}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                                {pivot.reason}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={lookupLoading}
+                              onClick={() => {
+                                setLookupType(pivot.indicatorType);
+                                setLookupValue(pivot.value);
+                                void executeMultiLookup(pivot.indicatorType, pivot.value);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50 shrink-0"
+                            >
+                              <Search className="w-3 h-3" />
+                              Run
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {aiOsintResult.searchQueries.length > 0 && (
+                    <div className="space-y-2">
+                      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        Suggested Search Queries &amp; Dorks
+                      </h3>
+                      <div className="space-y-1.5">
+                        {aiOsintResult.searchQueries.map((sq, idx) => (
+                          <div
+                            key={idx}
+                            className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                                  {sq.platform}
+                                </span>
+                                <code className="text-xs font-mono text-indigo-700 dark:text-indigo-300 break-all">
+                                  {sq.query}
+                                </code>
+                              </div>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {sq.purpose}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard.writeText(sq.query).catch(() => {});
+                                onNotify(`Copied ${sq.platform} query.`);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                            >
+                              <Copy className="w-3 h-3" />
+                              Copy
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {aiOsintResult.suggestedNodes.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                      <span className="text-xs text-slate-600 dark:text-slate-400">
+                        {aiOsintResult.suggestedNodes.length} structured AI lead node(s) ready to map
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleSpawnAiOsintNodes}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        Add AI Leads to Canvas ({aiOsintResult.suggestedNodes.length})
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 4. OSINT Indicator Extractor & Canvas Graph Spawner */}
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Radar className="w-4 h-4 text-blue-600" />
-                  <h2 className="text-sm font-semibold">OSINT Indicator Extractor &amp; Transforms</h2>
+                  <h2 className="text-sm font-semibold">
+                    Indicator Extractor &amp; Graph Spawner
+                  </h2>
                 </div>
                 <button
+                  type="button"
                   onClick={handleScanGraph}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
                 >
@@ -1186,12 +2191,13 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                 rows={4}
                 value={osintInput}
                 onChange={(e) => setOsintInput(e.target.value)}
-                placeholder="Paste threat report, logs, IPs (185.220.101.44), CIDR (10.24.0.0/16), domains, emails, BTC wallets, SHA-256 hashes, or phone numbers..."
+                placeholder="Paste threat report, logs, IPs (185.220.101.44), CIDR (10.24.0.0/16), URLs (https://...), domains, emails, BTC wallets, SHA-256 hashes, or phone numbers..."
                 className="w-full p-3 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
+                  type="button"
                   onClick={handleExtractFromText}
                   disabled={!osintInput.trim()}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40"
@@ -1199,14 +2205,26 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                   <Play className="w-3.5 h-3.5" />
                   Extract Entities from Text
                 </button>
-                <button
-                  onClick={spawnEntitiesToCanvas}
-                  disabled={osintEntities.length === 0}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 disabled:opacity-40"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  Spawn Entities onto Canvas ({osintEntities.length})
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {osintEntities.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setOsintEntities([])}
+                      className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      Clear List
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={spawnEntitiesToCanvas}
+                    disabled={osintEntities.length === 0}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 disabled:opacity-40"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Spawn Entities onto Canvas ({osintEntities.length})
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1217,25 +2235,68 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                     <tr>
                       <th className="text-left px-4 py-2.5 font-medium">Type</th>
                       <th className="text-left px-4 py-2.5 font-medium">Indicator Value</th>
-                      <th className="text-right px-4 py-2.5 font-medium">Transform</th>
+                      <th className="text-left px-4 py-2.5 font-medium hidden md:table-cell">
+                        Source / Findings
+                      </th>
+                      <th className="text-right px-4 py-2.5 font-medium">Multi-API Lookup</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {osintEntities.map((ent) => {
                       const style = ENTITY_STYLES[ent.type];
+                      const supported = OSINT_LOOKUP_SUPPORTED_TYPES.has(ent.type);
+                      const isRowLoading = lookupLoading && investigatingEntityId === ent.id;
+                      const riskBadge = ent.riskLevel ? riskBadgeStyle(ent.riskLevel) : null;
                       return (
                         <tr key={ent.id}>
                           <td className="px-4 py-2.5 whitespace-nowrap font-medium">
                             {style.icon} {style.label}
                           </td>
-                          <td className="px-4 py-2.5 font-mono break-all">{ent.value}</td>
-                          <td className="px-4 py-2.5 text-right">
+                          <td className="px-4 py-2.5 font-mono break-all">
+                            <div>{ent.value}</div>
+                            {ent.parentValue && (
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                {ent.relationLabel || 'LINKED'} from {ent.parentValue}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5 hidden md:table-cell">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {riskBadge && (
+                                <span
+                                  className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${riskBadge.className}`}
+                                >
+                                  {riskBadge.label}
+                                </span>
+                              )}
+                              {ent.relationLabel && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                  {ent.relationLabel}
+                                </span>
+                              )}
+                              {!riskBadge && !ent.relationLabel && (
+                                <span className="text-[11px] text-slate-400">—</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap">
                             <button
-                              disabled={enriching}
-                              onClick={() => handleEnrichEntity(ent)}
-                              className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              type="button"
+                              disabled={lookupLoading || !supported}
+                              onClick={() => void handleInvestigateEntity(ent)}
+                              title={
+                                supported
+                                  ? `Query enabled OSINT services for ${ent.value}`
+                                  : `${style.label} is not supported by automated lookups`
+                              }
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
                             >
-                              Run Transform
+                              {isRowLoading ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Search className="w-3 h-3" />
+                              )}
+                              {supported ? 'Investigate' : 'Local Only'}
                             </button>
                           </td>
                         </tr>
@@ -1643,6 +2704,99 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* OSINT Third-Party Service Secrets Reference Card */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 lg:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-blue-600" />
+                    <h2 className="text-sm font-semibold">
+                      Third-Party OSINT Service Secrets
+                    </h2>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Add these secret names in <span className="font-medium text-slate-700 dark:text-slate-300">Settings &gt; Secrets</span> so your third-party API keys stay encrypted on the server.
+                  </p>
+                </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={providersLoading}
+                      onClick={() => void loadOsintProviders(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${providersLoading ? 'animate-spin' : ''}`}
+                      />
+                      Check Status
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSubTabChange('osint')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700"
+                    >
+                      <Radar className="w-3.5 h-3.5" />
+                      Open OSINT Lab
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {osintProviders
+                    .filter((p) => p.requiresKey)
+                    .map((prov) => (
+                      <div
+                        key={prov.id}
+                        className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold truncate">{prov.name}</span>
+                            <span
+                              className={`px-1.5 py-0.5 text-[10px] font-medium rounded ${
+                                prov.configured
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                              }`}
+                            >
+                              {prov.configured ? 'Active' : 'Missing'}
+                            </span>
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                            {prov.envVarName}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isSafeExternalUrl(prov.docsUrl) && (
+                            <a
+                              href={prov.docsUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={`${prov.name} API key docs`}
+                              className="p-1.5 rounded-md text-slate-400 hover:text-blue-600 dark:hover:text-blue-400"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard.writeText(prov.envVarName).then(
+                                () => onNotify(`Copied ${prov.envVarName}.`),
+                                () => onNotify('Clipboard copy failed.')
+                              );
+                            }}
+                            title={`Copy ${prov.envVarName}`}
+                            className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </div>
           </div>
         )}
       </div>

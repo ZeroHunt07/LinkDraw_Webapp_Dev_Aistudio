@@ -1,4 +1,5 @@
 import { auth } from './firebase';
+import type { OsintIndicatorType, OsintProviderResult } from './osint';
 
 export interface GeneratedDiagramNodeSpec {
   refId: string;
@@ -115,10 +116,62 @@ export function assistFormulasWithAi(req: {
   return callAiEndpoint('/api/ai/formula-assist', req);
 }
 
+export interface ImageAnalysisResponse {
+  extractedText: string;
+  suggestedCaption: string;
+  visualSummary: string;
+  osintClues: string[];
+  detectedIndicators: {
+    type: OsintIndicatorType | 'phone';
+    value: string;
+  }[];
+  suggestedTags: string[];
+}
+
+export interface OsintAssistResponse {
+  executiveBrief: string;
+  riskAssessment: string;
+  corroboratedFindings: string[];
+  recommendedPivots: {
+    indicatorType: OsintIndicatorType;
+    value: string;
+    reason: string;
+  }[];
+  searchQueries: {
+    platform: string;
+    query: string;
+    purpose: string;
+  }[];
+  suggestedNodes: {
+    label: string;
+    shape: string;
+    reason: string;
+    tags: string[];
+  }[];
+}
+
 export function assistNoteWithAi(req: {
   action: 'summarize' | 'checklist' | 'expand' | 'extract_entities';
   title: string;
   body: string;
 }): Promise<NotesAssistResponse> {
   return callAiEndpoint('/api/ai/notes-assist', req);
+}
+
+export function analyzeImageWithAi(req: {
+  imageDataUrl: string;
+  task: 'extract_text' | 'describe' | 'osint_scan';
+  hint?: string;
+}): Promise<ImageAnalysisResponse> {
+  return callAiEndpoint('/api/ai/analyze-image', req);
+}
+
+export function assistOsintWithAi(req: {
+  question?: string;
+  extractedText?: string;
+  indicator?: { type: string; value: string } | null;
+  providerResults?: OsintProviderResult[];
+  graphNodes?: string[];
+}): Promise<OsintAssistResponse> {
+  return callAiEndpoint('/api/ai/osint-assist', req);
 }

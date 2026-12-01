@@ -164,6 +164,11 @@ function LinkDrawApp() {
   const [inspectedEdge, setInspectedEdge] = useState<GraphEdge | null>(null);
   const [inspectedSticky, setInspectedSticky] = useState<StickyNote | null>(null);
   const [notesTargetNodeId, setNotesTargetNodeId] = useState<string | null>(null);
+  const [pendingOsintSeed, setPendingOsintSeed] = useState<{
+    text: string;
+    sourceLabel?: string;
+    ts: number;
+  } | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
   const [isOnline, setIsOnline] = useState(
@@ -1353,6 +1358,11 @@ function LinkDrawApp() {
             onToggleBlurAllImages={() => void handleToggleBlurAllImages(activeBoard)}
             onLockWorkspaceNow={() => lockBoardForSession(activeBoard)}
             onOpenWorkspaceLockSetup={() => setLockSetupBoard(activeBoard)}
+            onSendToOsint={(text, sourceLabel) => {
+              setPendingOsintSeed({ text, sourceLabel, ts: Date.now() });
+              setUtilitySubTab('osint');
+              setSection('utilities');
+            }}
             onNotify={notify}
           />
         )}
@@ -1528,6 +1538,7 @@ function LinkDrawApp() {
                   }
                 }}
                 onFocusNodeOrEdge={focusNodeOrEdgeOnCanvas}
+                pendingOsintSeed={pendingOsintSeed}
                 onSignOut={() => signOutUser()}
                 onNotify={notify}
               />

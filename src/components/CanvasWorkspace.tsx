@@ -149,6 +149,7 @@ interface CanvasWorkspaceProps {
   onToggleBlurAllImages?: () => void;
   onLockWorkspaceNow?: () => void;
   onOpenWorkspaceLockSetup?: () => void;
+  onSendToOsint?: (text: string, sourceLabel?: string) => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -333,6 +334,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   onToggleBlurAllImages,
   onLockWorkspaceNow,
   onOpenWorkspaceLockSetup,
+  onSendToOsint,
   onNotify,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -4534,7 +4536,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 <Pencil className="w-3 h-3" />
                 <span>
                   {firstSelectedNode.shape === 'image'
-                    ? 'Edit Photo'
+                    ? 'Edit / AI Photo'
                     : firstSelectedNode.shape === 'video'
                     ? 'Edit Video'
                     : firstSelectedNode.shape === 'table'
@@ -4786,6 +4788,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             liveGraphRef.current = next;
             onCommitGraph(next, true);
           }}
+          onSendToOsint={onSendToOsint}
           onNotify={onNotify}
           onClose={() => setMediaStudioState(null)}
         />

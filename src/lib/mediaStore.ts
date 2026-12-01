@@ -286,6 +286,107 @@ export async function compressImageFileToDataUrl(
   }
 }
 
+export async function compressCanvasToMediaUrl(
+  sourceCanvas: HTMLCanvasElement,
+  maxDimension = 860,
+  maxChars = 115_000
+): Promise<{ dataUrl: string; width: number; height: number; approxKb: number; storedLocally: boolean }> {
+  const srcW = Math.max(1, sourceCanvas.width || 320);
+  const srcH = Math.max(1, sourceCanvas.height || 240);
+
+  let targetMax = maxDimension;
+  let bestDataUrl = '';
+  let bestW = srcW;
+  let bestH = srcH;
+
+  for (let pass = 0; pass < 4; pass++) {
+    const scale = Math.min(1, targetMax / Math.max(srcW, srcH));
+    const w = Math.max(40, Math.round(srcW * scale));
+    const h = Math.max(40, Math.round(srcH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) break;
+    ctx.drawImage(sourceCanvas, 0, 0, w, h);
+
+    for (const mime of ['image/jpeg', 'image/webp']) {
+      for (const q of [0.88, 0.76, 0.62, 0.48]) {
+        const out = canvas.toDataURL(mime, q);
+        bestDataUrl = out;
+        bestW = w;
+        bestH = h;
+        if (out.length <= maxChars) {
+          return {
+            dataUrl: out,
+            width: w,
+            height: h,
+            approxKb: Math.max(1, Math.round((out.length * 0.75) / 1024)),
+            storedLocally: false,
+          };
+        }
+      }
+    }
+    targetMax = Math.round(targetMax * 0.72);
+  }
+
+  if (bestDataUrl && bestDataUrl.length <= 165_000) {
+    return {
+      dataUrl: bestDataUrl,
+      width: bestW,
+      height: bestH,
+      approxKb: Math.max(1, Math.round((bestDataUrl.length * 0.75) / 1024)),
+      storedLocally: false,
+    };
+  }
+
+  const blob = await new Promise<Blob | null>((resolve) =>
+    sourceCanvas.toBlob((b) => resolve(b), 'image/jpeg', 0.85)
+  );
+  if (!blob) {
+    throw new Error('Could not export edited image.');
+  }
+  const uri = await saveLocalMediaBlob(blob);
+  return {
+    dataUrl: uri,
+    width: srcW,
+    height: srcH,
+    approxKb: Math.max(1, Math.round(blob.size / 1024)),
+    storedLocally: true,
+  };
+}
+
+export function exportCanvasForAiAnalysis(
+  sourceCanvas: HTMLCanvasElement,
+  maxDimension = 1280,
+  maxChars = 900_000
+): string {
+  const srcW = Math.max(1, sourceCanvas.width || 320);
+  const srcH = Math.max(1, sourceCanvas.height || 240);
+  let targetMax = maxDimension;
+
+  for (let pass = 0; pass < 3; pass++) {
+    const scale = Math.min(1, targetMax / Math.max(srcW, srcH));
+    const w = Math.max(40, Math.round(srcW * scale));
+    const h = Math.max(40, Math.round(srcH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) break;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(sourceCanvas, 0, 0, w, h);
+
+    for (const q of [0.9, 0.8, 0.68]) {
+      const out = canvas.toDataURL('image/jpeg', q);
+      if (out.length <= maxChars) return out;
+    }
+    targetMax = Math.round(targetMax * 0.72);
+  }
+  return sourceCanvas.toDataURL('image/jpeg', 0.65);
+}
+
 // --- Video URL Parsing & Local Video Poster Capture ---
 
 export interface ParsedVideoSource {
