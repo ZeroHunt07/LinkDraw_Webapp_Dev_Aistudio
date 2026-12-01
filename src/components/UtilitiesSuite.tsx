@@ -1,15 +1,20 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
+  Check,
   Clock,
+  Cloud,
   Copy,
   Download,
   GitBranch,
   Grid,
+  Loader2,
   LogOut,
   Network,
   Play,
   Radar,
+  Save,
   ScanSearch,
   Sparkles,
   Table2,
@@ -23,16 +28,24 @@ import type {
   UtilitySubTab,
 } from '../types/linkdraw';
 import {
+  analyzeBipartiteAndColoring,
   buildAdjacencyMatrix,
   buildGraphTimeline,
   CLUSTER_COLORS,
   computeCentrality,
+  computeExtendedTopologyMetrics,
   computeGraphTelemetry,
+  detectCommunitiesLabelPropagation,
   detectCycles,
+  findBridgesAndArticulationPoints,
   findConnectedComponents,
+  findStronglyConnectedComponents,
+  solveAStarPath,
   solveBFS,
   solveDFS,
   solveDijkstra,
+  solveEdmondsKarpMaxFlow,
+  solveKShortestPaths,
   solveKruskalMST,
   solveTopologicalSort,
 } from '../lib/algorithms';
@@ -55,14 +68,25 @@ import {
   triggerFileDownload,
 } from '../lib/exportEngine';
 import { makeSafeId } from '../lib/firestoreSync';
+import { assistFormulasWithAi } from '../lib/aiClient';
 import { firebaseProjectId, firestoreDatabaseId } from '../lib/firebase';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface UtilitiesSuiteProps {
   activeSubTab: UtilitySubTab;
   onSubTabChange: (tab: UtilitySubTab) => void;
+  boardId?: string;
+  pageId?: string;
   boardTitle: string;
   worksheetKey?: string;
+  savedFormulaCells?: Record<string, string>;
+  onSaveFormulaSheet?: (
+    boardId: string,
+    pageId: string,
+    sheetKey: string,
+    cells: Record<string, string>
+  ) => Promise<void>;
+  onDeleteFormulaSheet?: (boardId: string, pageId: string) => Promise<void>;
   graph: GraphDocument;
   fullGraph?: GraphDocument;
   theme: ThemeMode;
@@ -77,11 +101,35 @@ interface UtilitiesSuiteProps {
   onNotify: (msg: string) => void;
 }
 
+type SheetSyncState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
+
+function compactSheetCells(grid: SheetGrid): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(grid)) {
+    if (typeof v === 'string' && v.length > 0) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function sheetsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  const keysA = Object.keys(a).filter((k) => a[k] !== '');
+  const keysB = Object.keys(b).filter((k) => b[k] !== '');
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => a[k] === b[k]);
+}
+
 export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
   activeSubTab,
   onSubTabChange,
+  boardId = 'none',
+  pageId = 'default',
   boardTitle,
   worksheetKey,
+  savedFormulaCells,
+  onSaveFormulaSheet,
+  onDeleteFormulaSheet,
   graph,
   fullGraph,
   theme,
@@ -107,14 +155,258 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
   const [osintEntities, setOsintEntities] = useState<OsintEntity[]>([]);
   const [enriching, setEnriching] = useState(false);
 
-  // Formula Data Sheet state (always starts empty and clears on each worksheet switch)
-  const [sheetGrid, setSheetGrid] = useState<SheetGrid>({});
+  // Formula Data Sheet state (persisted per workspace & page in Firestore)
+  const resolvedSheetKey = worksheetKey || `${boardId}::${pageId}`;
+  const [sheetGrid, setSheetGrid] = useState<SheetGrid>(() => ({ ...(savedFormulaCells ?? {}) }));
   const [selectedCell, setSelectedCell] = useState<string>('A1');
+  const [sheetSyncState, setSheetSyncState] = useState<SheetSyncState>(() =>
+    savedFormulaCells && Object.keys(savedFormulaCells).length > 0 ? 'saved' : 'idle'
+  );
+  const [sheetSaveError, setSheetSaveError] = useState<string | null>(null);
 
+  // Formula AI Assistant state
+  const [formulaAiPrompt, setFormulaAiPrompt] = useState('');
+  const [formulaAiLoading, setFormulaAiLoading] = useState(false);
+  const [formulaAiNote, setFormulaAiNote] = useState<string | null>(null);
+  const [formulaAiError, setFormulaAiError] = useState<string | null>(null);
+
+  const loadedKeyRef = useRef<string>(resolvedSheetKey);
+  const dirtyRef = useRef(false);
+  const savingRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const onSaveSheetRef = useRef(onSaveFormulaSheet);
+  const onDeleteSheetRef = useRef(onDeleteFormulaSheet);
+  const latestSheetRef = useRef<{
+    grid: SheetGrid;
+    boardId: string;
+    pageId: string;
+    sheetKey: string;
+  }>({
+    grid: { ...(savedFormulaCells ?? {}) },
+    boardId,
+    pageId,
+    sheetKey: resolvedSheetKey,
+  });
+
+  onSaveSheetRef.current = onSaveFormulaSheet;
+  onDeleteSheetRef.current = onDeleteFormulaSheet;
+
+  const clearSheetSaveTimer = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+  }, []);
+
+  const persistFormulaSheet = useCallback(
+    async (
+      target: { grid: SheetGrid; boardId: string; pageId: string; sheetKey: string },
+      silent = true
+    ): Promise<boolean> => {
+      if (!onSaveSheetRef.current) return true;
+      const compacted = compactSheetCells(target.grid);
+      savingRef.current = true;
+      if (mountedRef.current) {
+        setSheetSyncState('saving');
+        setSheetSaveError(null);
+      }
+      try {
+        if (Object.keys(compacted).length === 0 && onDeleteSheetRef.current) {
+          await onDeleteSheetRef.current(target.boardId, target.pageId);
+          if (mountedRef.current && loadedKeyRef.current === target.sheetKey) {
+            dirtyRef.current = false;
+            setSheetSyncState('idle');
+          }
+        } else {
+          await onSaveSheetRef.current(target.boardId, target.pageId, target.sheetKey, compacted);
+          if (mountedRef.current && loadedKeyRef.current === target.sheetKey) {
+            dirtyRef.current = false;
+            setSheetSyncState(Object.keys(compacted).length > 0 ? 'saved' : 'idle');
+          }
+        }
+        if (!silent) onNotify('Formula sheet saved to cloud.');
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to save formula sheet.';
+        if (mountedRef.current) {
+          setSheetSyncState('error');
+          setSheetSaveError(msg);
+        }
+        return false;
+      } finally {
+        savingRef.current = false;
+      }
+    },
+    [onNotify]
+  );
+
+  // Hydrate & flush across worksheet switches
   useEffect(() => {
+    if (loadedKeyRef.current !== resolvedSheetKey) {
+      clearSheetSaveTimer();
+      if (dirtyRef.current && onSaveSheetRef.current) {
+        const prev = latestSheetRef.current;
+        void onSaveSheetRef.current(
+          prev.boardId,
+          prev.pageId,
+          prev.sheetKey,
+          compactSheetCells(prev.grid)
+        ).catch(() => {});
+      }
+      loadedKeyRef.current = resolvedSheetKey;
+      dirtyRef.current = false;
+      const hydrated = { ...(savedFormulaCells ?? {}) };
+      latestSheetRef.current = { grid: hydrated, boardId, pageId, sheetKey: resolvedSheetKey };
+      setSheetGrid(hydrated);
+      setSelectedCell('A1');
+      setSheetSaveError(null);
+      setSheetSyncState(Object.keys(hydrated).length > 0 ? 'saved' : 'idle');
+      setFormulaAiNote(null);
+      setFormulaAiError(null);
+      return;
+    }
+
+    latestSheetRef.current.boardId = boardId;
+    latestSheetRef.current.pageId = pageId;
+    latestSheetRef.current.sheetKey = resolvedSheetKey;
+
+    if (!dirtyRef.current && !savingRef.current) {
+      const incoming = { ...(savedFormulaCells ?? {}) };
+      setSheetGrid((prev) => {
+        if (sheetsEqual(prev, incoming)) return prev;
+        latestSheetRef.current.grid = incoming;
+        return incoming;
+      });
+      setSheetSyncState(Object.keys(incoming).length > 0 ? 'saved' : 'idle');
+    }
+  }, [resolvedSheetKey, boardId, pageId, savedFormulaCells, clearSheetSaveTimer]);
+
+  // Flush unsaved formula sheet edits on unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearSheetSaveTimer();
+      if (dirtyRef.current && onSaveSheetRef.current) {
+        const snap = latestSheetRef.current;
+        void onSaveSheetRef.current(
+          snap.boardId,
+          snap.pageId,
+          snap.sheetKey,
+          compactSheetCells(snap.grid)
+        ).catch(() => {});
+      }
+    };
+  }, [clearSheetSaveTimer]);
+
+  const updateSheetGrid = useCallback(
+    (updater: SheetGrid | ((prev: SheetGrid) => SheetGrid), immediate = false) => {
+      clearSheetSaveTimer();
+      setSheetGrid((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        dirtyRef.current = true;
+        latestSheetRef.current = {
+          grid: next,
+          boardId,
+          pageId,
+          sheetKey: resolvedSheetKey,
+        };
+        setSheetSyncState('dirty');
+        setSheetSaveError(null);
+        if (immediate) {
+          void persistFormulaSheet(latestSheetRef.current, true);
+        } else {
+          saveTimerRef.current = window.setTimeout(() => {
+            saveTimerRef.current = null;
+            if (dirtyRef.current) {
+              void persistFormulaSheet(latestSheetRef.current, true);
+            }
+          }, 450);
+        }
+        return next;
+      });
+    },
+    [boardId, pageId, resolvedSheetKey, clearSheetSaveTimer, persistFormulaSheet]
+  );
+
+  const handleManualSaveSheet = async () => {
+    clearSheetSaveTimer();
+    await persistFormulaSheet(
+      {
+        grid: sheetGrid,
+        boardId,
+        pageId,
+        sheetKey: resolvedSheetKey,
+      },
+      false
+    );
+  };
+
+  const handleClearSheet = async () => {
+    clearSheetSaveTimer();
+    dirtyRef.current = false;
     setSheetGrid({});
     setSelectedCell('A1');
-  }, [worksheetKey]);
+    setSheetSaveError(null);
+    latestSheetRef.current = {
+      grid: {},
+      boardId,
+      pageId,
+      sheetKey: resolvedSheetKey,
+    };
+    if (onDeleteFormulaSheet) {
+      try {
+        setSheetSyncState('saving');
+        await onDeleteFormulaSheet(boardId, pageId);
+        setSheetSyncState('idle');
+      } catch (err) {
+        setSheetSyncState('error');
+        setSheetSaveError(err instanceof Error ? err.message : 'Unable to clear cloud sheet.');
+      }
+    } else if (onSaveFormulaSheet) {
+      await persistFormulaSheet(latestSheetRef.current, true);
+    } else {
+      setSheetSyncState('idle');
+    }
+    onNotify('Data sheet cleared.');
+  };
+
+  const handleFormulaAiAssist = async () => {
+    const prompt = formulaAiPrompt.trim();
+    if (!prompt || formulaAiLoading) return;
+    setFormulaAiLoading(true);
+    setFormulaAiError(null);
+    setFormulaAiNote(null);
+    try {
+      const res = await assistFormulasWithAi({
+        prompt,
+        selectedCell,
+        existingCells: compactSheetCells(sheetGrid),
+        graphNodes: graph.nodes.map((n) => n.text).filter(Boolean),
+      });
+      if (res.updates.length > 0) {
+        updateSheetGrid((prev) => {
+          const next = { ...prev };
+          for (const u of res.updates) {
+            if (u.value) next[u.cell] = u.value;
+            else delete next[u.cell];
+          }
+          return next;
+        }, true);
+      }
+      setFormulaAiNote(
+        res.explanation ||
+          `Applied ${res.updates.length} cell update${res.updates.length === 1 ? '' : 's'}.`
+      );
+      setFormulaAiPrompt('');
+      onNotify(`Formula AI updated ${res.updates.length} cell(s).`);
+    } catch (err) {
+      setFormulaAiError(err instanceof Error ? err.message : 'Formula AI request failed.');
+    } finally {
+      setFormulaAiLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (graph.nodes.length > 0) {
@@ -129,6 +421,11 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
 
   const telemetry = useMemo(
     () => computeGraphTelemetry(graph.nodes, graph.edges),
+    [graph.nodes, graph.edges]
+  );
+
+  const extendedMetrics = useMemo(
+    () => computeExtendedTopologyMetrics(graph.nodes, graph.edges),
     [graph.nodes, graph.edges]
   );
 
@@ -167,7 +464,67 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
     }
     onHighlightElements(res.nodePath, res.edgePath);
     setSolverSummary(
-      `Dijkstra Shortest Path: ${res.nodePath.length} hops, total weight ${res.totalCost.toFixed(2)}.`
+      `Dijkstra Shortest Path: ${res.nodePath.length} nodes (${res.edgePath.length} hops), total weight ${res.totalCost.toFixed(2)}.`
+    );
+  };
+
+  const runAStar = () => {
+    if (!sourceNodeId || !targetNodeId) return;
+    const res = solveAStarPath(graph.nodes, graph.edges, sourceNodeId, targetNodeId);
+    if (!res) {
+      setSolverSummary('A*: No path found between selected nodes.');
+      onHighlightElements([], []);
+      return;
+    }
+    onHighlightElements(res.nodePath, res.edgePath);
+    setSolverSummary(
+      `A* Euclidean Path: ${res.nodePath.length} nodes (${res.edgePath.length} hops), cost ${res.totalCost.toFixed(2)} (explored ${res.exploredCount} node(s)).`
+    );
+  };
+
+  const runKShortest = () => {
+    if (!sourceNodeId || !targetNodeId) return;
+    const paths = solveKShortestPaths(graph.nodes, graph.edges, sourceNodeId, targetNodeId, 3);
+    if (paths.length === 0) {
+      setSolverSummary('Top-3 Alt Paths: No route connects the selected nodes.');
+      onHighlightElements([], []);
+      return;
+    }
+    const allNodes = new Set<string>();
+    const allEdges = new Set<string>();
+    paths.forEach((p) => {
+      p.nodePath.forEach((id) => allNodes.add(id));
+      p.edgePath.forEach((id) => allEdges.add(id));
+    });
+    onHighlightElements([...allNodes], [...allEdges]);
+    const labelMap = new Map(graph.nodes.map((n) => [n.id, n.text || n.id]));
+    const summaryLines = paths.map(
+      (p, idx) =>
+        `#${idx + 1} (w=${p.totalCost.toFixed(2)}): ${p.nodePath.map((id) => labelMap.get(id) ?? id).join(' → ')}`
+    );
+    setSolverSummary(`Found ${paths.length} alternative simple route(s):\n${summaryLines.join('\n')}`);
+  };
+
+  const runMaxFlow = () => {
+    if (!sourceNodeId || !targetNodeId) return;
+    if (sourceNodeId === targetNodeId) {
+      setSolverSummary('Max Flow / Min-Cut: Select two different nodes for Source and Target.');
+      return;
+    }
+    const res = solveEdmondsKarpMaxFlow(graph.nodes, graph.edges, sourceNodeId, targetNodeId);
+    const highlightEdges = res.minCutEdgeIds.length > 0 ? res.minCutEdgeIds : res.flowEdgeIds;
+    onHighlightElements(res.reachableSourceIds, highlightEdges);
+    const edgeLabelMap = new Map(
+      graph.edges.map((e) => [
+        e.id,
+        e.label || `${graph.nodes.find((n) => n.id === e.a)?.text ?? e.a}→${graph.nodes.find((n) => n.id === e.b)?.text ?? e.b}`,
+      ])
+    );
+    const cutList = res.minCutEdgeIds.map((id) => edgeLabelMap.get(id) ?? id).slice(0, 6);
+    setSolverSummary(
+      `Edmonds-Karp Max Flow: ${res.maxFlow.toFixed(2)} capacity units across ${res.flowEdgeIds.length} active edge(s). Min-Cut highlights ${res.minCutEdgeIds.length} bottleneck edge(s)${
+        cutList.length > 0 ? ` (${cutList.join(', ')})` : ''
+      }.`
     );
   };
 
@@ -223,6 +580,28 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
     );
   };
 
+  const runBridgesAndCuts = () => {
+    const res = findBridgesAndArticulationPoints(graph.nodes, graph.edges);
+    onHighlightElements(
+      res.articulationNodeIds,
+      res.bridges.map((b) => b.id)
+    );
+    setSolverSummary(
+      res.bridges.length === 0 && res.articulationNodeIds.length === 0
+        ? 'Network is biconnected: no single-point-of-failure cut vertices or bridge edges.'
+        : `Found ${res.articulationNodeIds.length} articulation point(s) (cut vertices) and ${res.bridges.length} critical bridge edge(s).`
+    );
+  };
+
+  const runSCC = () => {
+    const res = findStronglyConnectedComponents(graph.nodes, graph.edges);
+    const nonTrivialCount = res.sccs.filter((c) => c.length > 1).length;
+    onHighlightElements(res.nonTrivialNodeIds, res.internalEdgeIds);
+    setSolverSummary(
+      `Tarjan SCC: ${res.sccs.length} strongly connected component(s) (${nonTrivialCount} multi-node cyclic cluster(s) with ${res.nonTrivialNodeIds.length} nodes highlighted).`
+    );
+  };
+
   const runComponents = () => {
     const res = findConnectedComponents(graph.nodes, graph.edges);
     const nextNodes = graph.nodes.map((n) => {
@@ -231,6 +610,39 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
     });
     onUpdateGraph({ ...graph, nodes: nextNodes }, true);
     setSolverSummary(`Colored ${res.components.length} connected component cluster(s).`);
+  };
+
+  const runCommunities = () => {
+    const res = detectCommunitiesLabelPropagation(graph.nodes, graph.edges);
+    const nextNodes = graph.nodes.map((n) => {
+      const cIdx = res.nodeCommunityMap.get(n.id) ?? 0;
+      return { ...n, color: CLUSTER_COLORS[cIdx % CLUSTER_COLORS.length] };
+    });
+    onUpdateGraph({ ...graph, nodes: nextNodes }, true);
+    setSolverSummary(
+      `Label Propagation detected and colored ${res.communities.length} weighted community cluster(s).`
+    );
+  };
+
+  const runBipartiteColoring = () => {
+    const res = analyzeBipartiteAndColoring(graph.nodes, graph.edges);
+    const nextNodes = graph.nodes.map((n) => {
+      const cIdx = res.nodeColorIndexMap.get(n.id) ?? 0;
+      return { ...n, color: CLUSTER_COLORS[cIdx % CLUSTER_COLORS.length] };
+    });
+    onUpdateGraph({ ...graph, nodes: nextNodes }, true);
+    if (!res.isBipartite && res.oddCycleEdgeIds.length > 0) {
+      onHighlightElements([], res.oddCycleEdgeIds);
+    } else {
+      onHighlightElements([], []);
+    }
+    setSolverSummary(
+      `${
+        res.isBipartite
+          ? 'Graph is Bipartite (2-colorable).'
+          : `Graph is NOT Bipartite (${res.oddCycleEdgeIds.length} odd-cycle edge(s) highlighted).`
+      } Applied DSATUR greedy vertex coloring using ${res.chromaticCount} distinct color(s).`
+    );
   };
 
   const autoSizeByCentrality = () => {
@@ -508,6 +920,26 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                   </div>
                 ))}
               </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs pt-1">
+                {[
+                  { label: 'Diameter (hops)', val: extendedMetrics.diameter },
+                  { label: 'Radius (hops)', val: extendedMetrics.radius },
+                  { label: 'Avg Shortest Path', val: extendedMetrics.avgShortestPath.toFixed(2) },
+                  { label: 'Clustering Coeff', val: extendedMetrics.clusteringCoeff.toFixed(3) },
+                  { label: 'Isolated Nodes', val: extendedMetrics.isolatedCount },
+                ].map((m) => (
+                  <div
+                    key={m.label}
+                    className="p-2.5 rounded-lg bg-slate-50/70 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800/80"
+                  >
+                    <div className="text-slate-500 dark:text-slate-400">{m.label}</div>
+                    <div className="font-mono text-xs font-semibold mt-0.5 tabular-nums">
+                      {m.val}
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
 
             {/* Automated Layouts */}
@@ -595,6 +1027,24 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                     Dijkstra Shortest Path
                   </button>
                   <button
+                    onClick={runAStar}
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                  >
+                    A* Shortest Path
+                  </button>
+                  <button
+                    onClick={runKShortest}
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Top-3 Alt Paths
+                  </button>
+                  <button
+                    onClick={runMaxFlow}
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Max Flow / Min-Cut
+                  </button>
+                  <button
                     onClick={runBFS}
                     className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
@@ -625,15 +1075,39 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                     Detect Cycles
                   </button>
                   <button
+                    onClick={runBridgesAndCuts}
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Bridges &amp; Cut Vertices
+                  </button>
+                  <button
+                    onClick={runSCC}
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Tarjan SCC (Directed)
+                  </button>
+                  <button
                     onClick={runComponents}
                     className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
                     Color Components
                   </button>
+                  <button
+                    onClick={runCommunities}
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Detect Communities (Color)
+                  </button>
+                  <button
+                    onClick={runBipartiteColoring}
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Bipartite &amp; DSATUR Coloring
+                  </button>
                 </div>
 
                 {solverSummary && (
-                  <p className="text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/30 p-3 rounded-lg border border-blue-200 dark:border-blue-900">
+                  <p className="text-xs font-medium whitespace-pre-line text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/30 p-3 rounded-lg border border-blue-200 dark:border-blue-900">
                     {solverSummary}
                   </p>
                 )}
@@ -777,11 +1251,45 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
         {/* SUB-TAB 3: FORMULAS */}
         {activeSubTab === 'formulas' && (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-semibold">Data Sheet &amp; Formula Engine</h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Fresh empty sheet per worksheet. Supports =SUM(A1:B4), =AVERAGE(...), =IF(...), =NODE("Name","progress"), =GRAPH("nodes")
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="text-sm font-semibold">Data Sheet &amp; Formula Engine</h2>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    {sheetSyncState === 'saving' && (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
+                        <span>Saving...</span>
+                      </>
+                    )}
+                    {sheetSyncState === 'saved' && (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                        <span className="text-emerald-700 dark:text-emerald-400">Saved to cloud</span>
+                      </>
+                    )}
+                    {sheetSyncState === 'dirty' && (
+                      <>
+                        <Cloud className="w-3 h-3 text-amber-500" />
+                        <span>Unsaved edits...</span>
+                      </>
+                    )}
+                    {sheetSyncState === 'idle' && (
+                      <>
+                        <Cloud className="w-3 h-3" />
+                        <span>Auto-sync enabled</span>
+                      </>
+                    )}
+                    {sheetSyncState === 'error' && (
+                      <>
+                        <AlertCircle className="w-3 h-3 text-red-500" />
+                        <span className="text-red-600 dark:text-red-400">Save failed</span>
+                      </>
+                    )}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Persisted per workspace &amp; page. Supports =SUM(A1:B4), =AVERAGE(...), =IF(...), =NODE(&quot;Name&quot;,&quot;progress&quot;), =GRAPH(&quot;nodes&quot;)
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -791,25 +1299,86 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                 <input
                   type="text"
                   value={sheetGrid[selectedCell] ?? ''}
-                  onChange={(e) =>
-                    setSheetGrid({ ...sheetGrid, [selectedCell]: e.target.value })
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    updateSheetGrid((prev) => ({ ...prev, [selectedCell]: val }));
+                  }}
                   placeholder="Enter value or =FORMULA..."
-                  className="w-56 sm:w-72 px-3 py-1.5 font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                  className="w-48 sm:w-64 px-3 py-1.5 font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
                 />
                 <button
                   type="button"
+                  disabled={sheetSyncState === 'saving'}
+                  onClick={handleManualSaveSheet}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Save Sheet
+                </button>
+                <button
+                  type="button"
                   disabled={Object.values(sheetGrid).every((v) => !v)}
-                  onClick={() => {
-                    setSheetGrid({});
-                    setSelectedCell('A1');
-                    onNotify('Data sheet cleared.');
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40"
+                  onClick={handleClearSheet}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 whitespace-nowrap shrink-0"
                 >
                   Clear Sheet
                 </button>
               </div>
+            </div>
+
+            {sheetSaveError && (
+              <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                <span className="truncate">Formula save error: {sheetSaveError}</span>
+                <button
+                  type="button"
+                  onClick={handleManualSaveSheet}
+                  className="px-2.5 py-1 rounded bg-red-600 text-white font-medium shrink-0 hover:bg-red-700"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
+            {/* AI Formula Assistant Bar */}
+            <div className="p-3 rounded-xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 space-y-2">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 shrink-0">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  AI Formula Assistant
+                </div>
+                <input
+                  type="text"
+                  value={formulaAiPrompt}
+                  onChange={(e) => setFormulaAiPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleFormulaAiAssist();
+                    }
+                  }}
+                  placeholder="Describe formulas or metrics to populate (e.g., Track progress of all canvas nodes in A1:B8 with average)..."
+                  className="flex-1 px-3 py-1.5 text-xs rounded-lg border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                />
+                <button
+                  type="button"
+                  disabled={!formulaAiPrompt.trim() || formulaAiLoading}
+                  onClick={handleFormulaAiAssist}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 whitespace-nowrap shrink-0"
+                >
+                  {formulaAiLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  Generate Formulas
+                </button>
+              </div>
+              {formulaAiNote && (
+                <p className="text-xs text-indigo-800 dark:text-indigo-200">{formulaAiNote}</p>
+              )}
+              {formulaAiError && (
+                <p className="text-xs text-red-600 dark:text-red-400">{formulaAiError}</p>
+              )}
             </div>
 
             <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
@@ -850,9 +1419,17 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                                 type="text"
                                 autoFocus
                                 value={sheetGrid[cellId] ?? ''}
-                                onChange={(e) =>
-                                  setSheetGrid({ ...sheetGrid, [cellId]: e.target.value })
-                                }
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  updateSheetGrid((prev) => ({ ...prev, [cellId]: val }));
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    const nextRow = Math.min(10, r + 1);
+                                    setSelectedCell(`${c}${nextRow}`);
+                                  }
+                                }}
                                 className="w-full px-2.5 py-2 font-mono bg-blue-50/40 dark:bg-blue-950/20 focus:outline-none"
                               />
                             ) : (

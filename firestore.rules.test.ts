@@ -98,5 +98,13 @@ export const DIRTY_DOZEN_VECTORS = [
     operation: 'list',
     expected: 'PERMISSION_DENIED',
     reason: 'allow list enforces request.auth.uid in existing().memberUids'
+  },
+  {
+    id: 13,
+    name: 'Cross-Tenant Formula Sheet Read',
+    path: '/users/victim_uid/formula_sheets/board_1__page_default',
+    operation: 'get',
+    expected: 'PERMISSION_DENIED',
+    reason: 'request.auth.uid == userId enforced on /users/{userId}/formula_sheets'
   }
 ];

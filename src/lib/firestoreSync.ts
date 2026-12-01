@@ -20,6 +20,7 @@ import {
 import type {
   BoardComment,
   CollabPresence,
+  FormulaSheetRecord,
   FreehandStroke,
   GraphDocument,
   GraphEdge,
@@ -1777,6 +1778,114 @@ export async function saveWorkspaceLockConfig(
 export async function deleteWorkspaceLockConfig(uid: string, boardId: string): Promise<void> {
   const safeBoardId = sanitizeElementId(boardId, 'board');
   const path = `users/${uid}/workspace_locks/${safeBoardId}`;
+  try {
+    await deleteDoc(doc(db, path));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+// --- User-Private Persistent Formula Sheets ---
+export function makeFormulaSheetDocId(boardId: string, pageId: string): string {
+  const cleanBoard = (boardId || 'none').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 56) || 'none';
+  const cleanPage = (pageId || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 56) || 'default';
+  return `${cleanBoard}__${cleanPage}`.slice(0, 128);
+}
+
+export function subscribeUserFormulaSheets(
+  uid: string,
+  onChange: (sheetsByKey: Record<string, FormulaSheetRecord>) => void
+): Unsubscribe {
+  const path = `users/${uid}/formula_sheets`;
+  return onSnapshot(
+    collection(db, path),
+    (snap) => {
+      const map: Record<string, FormulaSheetRecord> = {};
+      for (const d of snap.docs) {
+        const data = d.data();
+        const boardId = String(data.boardId ?? '');
+        const pageId = String(data.pageId ?? '');
+        const sheetKey = String(data.sheetKey ?? `${boardId || 'none'}::${pageId || 'default'}`);
+        const rawCells = data.cells && typeof data.cells === 'object' ? (data.cells as Record<string, unknown>) : {};
+        const cells: Record<string, string> = {};
+        for (const [k, v] of Object.entries(rawCells)) {
+          if (typeof v === 'string' && v.length > 0) {
+            cells[k] = v;
+          }
+        }
+        map[sheetKey] = {
+          id: d.id,
+          ownerId: String(data.ownerId ?? uid),
+          boardId,
+          pageId,
+          sheetKey,
+          cells,
+          createdAt: toMillis(data.createdAt),
+          updatedAt: toMillis(data.updatedAt),
+        };
+      }
+      onChange(map);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function saveUserFormulaSheet(
+  uid: string,
+  opts: {
+    boardId: string;
+    pageId: string;
+    sheetKey: string;
+    cells: Record<string, string>;
+  }
+): Promise<void> {
+  const sheetId = makeFormulaSheetDocId(opts.boardId, opts.pageId);
+  const path = `users/${uid}/formula_sheets/${sheetId}`;
+  const docRef = doc(db, path);
+  const cleanCells: Record<string, string> = {};
+  for (const [k, v] of Object.entries(opts.cells)) {
+    if (typeof v === 'string' && v.length > 0 && Object.keys(cleanCells).length < 500) {
+      cleanCells[k.slice(0, 24)] = v.slice(0, 500);
+    }
+  }
+  const safeBoardId = String(opts.boardId || 'none').slice(0, 128);
+  const safePageId = String(opts.pageId || 'default').slice(0, 128);
+  const safeSheetKey = String(opts.sheetKey || `${safeBoardId}::${safePageId}`).slice(0, 260);
+
+  let opType: OperationType = OperationType.WRITE;
+  try {
+    opType = OperationType.GET;
+    const existingSnap = await getDoc(docRef);
+    if (!existingSnap.exists()) {
+      opType = OperationType.CREATE;
+      await setDoc(docRef, {
+        ownerId: uid,
+        boardId: safeBoardId,
+        pageId: safePageId,
+        sheetKey: safeSheetKey,
+        cells: cleanCells,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      opType = OperationType.UPDATE;
+      await updateDoc(docRef, {
+        cells: cleanCells,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, opType, path);
+  }
+}
+
+export async function deleteUserFormulaSheet(
+  uid: string,
+  boardId: string,
+  pageId: string
+): Promise<void> {
+  const sheetId = makeFormulaSheetDocId(boardId, pageId);
+  const path = `users/${uid}/formula_sheets/${sheetId}`;
   try {
     await deleteDoc(doc(db, path));
   } catch (err) {

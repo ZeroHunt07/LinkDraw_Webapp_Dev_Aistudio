@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { BarChart3, EyeOff, FileText, Film, ImagePlus, Plus, Table, Trash2, X } from 'lucide-react';
+import { BarChart3, Copy, EyeOff, FileText, Film, ImagePlus, Plus, Table, Trash2, X } from 'lucide-react';
 import type {
   ArrowType,
   CanvasLayerName,
@@ -33,6 +33,7 @@ const STICKY_SWATCHES = ['#fef08a', '#bbf7d0', '#bfdbfe', '#fecaca', '#e9d5ff'];
 interface NodeInspectorProps {
   node: GraphNode;
   onUpdate: (updated: GraphNode) => void;
+  onDuplicate?: (source: GraphNode) => void;
   onDelete: (id: string) => void;
   onOpenLinkedNote: (node: GraphNode) => void;
   onClose: () => void;
@@ -41,6 +42,7 @@ interface NodeInspectorProps {
 export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
   node,
   onUpdate,
+  onDuplicate,
   onDelete,
   onOpenLinkedNote,
   onClose,
@@ -632,18 +634,41 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center justify-between px-5 py-3.5 border-t border-slate-200 dark:border-slate-800">
-          <button
-            type="button"
-            onClick={() => {
-              onDelete(node.id);
-              onClose();
-            }}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            Delete Node
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-slate-200 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onDelete(node.id);
+                onClose();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Delete
+            </button>
+            {onDuplicate && (
+              <button
+                type="button"
+                onClick={() => {
+                  const parsedTags = tagsInput
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  onDuplicate({
+                    ...draft,
+                    tags: parsedTags,
+                    updatedAt: Date.now(),
+                  });
+                  onClose();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800 hover:bg-blue-50 dark:hover:bg-blue-950/30 rounded-lg whitespace-nowrap shrink-0"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Duplicate Node
+              </button>
+            )}
+          </div>
           <div className="flex items-center gap-2">
             <button
               type="button"

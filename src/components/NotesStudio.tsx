@@ -15,6 +15,7 @@ import {
   Search,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   ChecklistItem,
@@ -24,6 +25,7 @@ import type {
   NoteType,
 } from '../types/linkdraw';
 import { makeSafeId } from '../lib/firestoreSync';
+import { assistNoteWithAi, type NotesAssistResponse } from '../lib/aiClient';
 
 interface NotesStudioProps {
   uid: string;
@@ -36,6 +38,7 @@ interface NotesStudioProps {
   onDeleteNote: (noteId: string) => Promise<void>;
   onJumpToNode: (nodeId: string) => void;
   onCreateNodeFromNote: (note: NoteRecord) => Promise<void> | void;
+  onSpawnAiNodes?: (specs: { label: string; shape: string; tags: string[] }[]) => void;
 }
 
 type SyncState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
@@ -114,6 +117,7 @@ export const NotesStudio: React.FC<NotesStudioProps> = ({
   onDeleteNote,
   onJumpToNode,
   onCreateNodeFromNote,
+  onSpawnAiNodes,
 }) => {
   const [folderFilter, setFolderFilter] = useState<string>('__all__');
   const [search, setSearch] = useState('');
@@ -125,6 +129,16 @@ export const NotesStudio: React.FC<NotesStudioProps> = ({
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [syncState, setSyncState] = useState<SyncState>('idle');
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  // Notes AI Assistant state
+  const [aiActionLoading, setAiActionLoading] = useState<
+    null | 'summarize' | 'checklist' | 'expand' | 'extract_entities'
+  >(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiResult, setAiResult] = useState<{
+    action: 'summarize' | 'checklist' | 'expand' | 'extract_entities';
+    data: NotesAssistResponse;
+  } | null>(null);
 
   // Refs for race-free auto-save & unmount flush
   const draftRef = useRef<NoteRecord | null>(null);
@@ -276,6 +290,8 @@ export const NotesStudio: React.FC<NotesStudioProps> = ({
       setCreatingFolder(false);
       setSyncState('idle');
       setSaveError(null);
+      setAiResult(null);
+      setAiError(null);
     }
   }, [boardId, clearAutoSaveTimer, flushPendingSave]);
 
@@ -298,6 +314,8 @@ export const NotesStudio: React.FC<NotesStudioProps> = ({
       setCreatingFolder(false);
       setSyncState('saved');
       setSaveError(null);
+      setAiResult(null);
+      setAiError(null);
     },
     [clearAutoSaveTimer, flushPendingSave]
   );
@@ -338,6 +356,8 @@ export const NotesStudio: React.FC<NotesStudioProps> = ({
       setIsNewDraft(true);
       setCreatingFolder(false);
       setSaveError(null);
+      setAiResult(null);
+      setAiError(null);
       if (linkedNode) {
         // Persist node-linked note immediately so cross-navigation always preserves it
         dirtyRef.current = true;
@@ -492,6 +512,77 @@ export const NotesStudio: React.FC<NotesStudioProps> = ({
     setSelectedNoteId(null);
     setSyncState('idle');
     setSaveError(null);
+    setAiResult(null);
+    setAiError(null);
+  };
+
+  const runNoteAiAssist = async (
+    action: 'summarize' | 'checklist' | 'expand' | 'extract_entities'
+  ) => {
+    if (!draft || aiActionLoading) return;
+    setAiActionLoading(action);
+    setAiError(null);
+    try {
+      const data = await assistNoteWithAi({
+        action,
+        title: draft.title,
+        body: draft.body,
+      });
+      setAiResult({ action, data });
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'AI note assistant failed.');
+    } finally {
+      setAiActionLoading(null);
+    }
+  };
+
+  const applyAiBody = (mode: 'append' | 'replace') => {
+    if (!aiResult?.data.resultText) return;
+    const addition = aiResult.data.resultText.trim();
+    if (!addition) return;
+    updateDraftAndAutoSave(
+      (prev) => ({
+        ...prev,
+        body:
+          mode === 'replace'
+            ? addition
+            : prev.body.trim()
+            ? `${prev.body.trim()}\n\n---\n\n${addition}`
+            : addition,
+      }),
+      true
+    );
+  };
+
+  const applyAiChecklistItems = () => {
+    if (!aiResult || aiResult.data.checklistItems.length === 0) return;
+    updateDraftAndAutoSave((prev) => {
+      const existingLower = new Set(prev.checklist.map((c) => c.text.trim().toLowerCase()));
+      const additions: ChecklistItem[] = aiResult.data.checklistItems
+        .map((text) => text.trim().slice(0, 300))
+        .filter((text) => text && !existingLower.has(text.toLowerCase()))
+        .map((text) => ({ text, checked: false }));
+      if (additions.length === 0) return prev;
+      return { ...prev, checklist: [...prev.checklist, ...additions] };
+    }, true);
+  };
+
+  const applyAiTags = () => {
+    if (!aiResult || aiResult.data.suggestedTags.length === 0) return;
+    const current = parseTags(tagsText);
+    const seen = new Set(current.map((t) => t.toLowerCase()));
+    const merged = [...current];
+    for (const tag of aiResult.data.suggestedTags) {
+      const clean = tag.trim();
+      if (clean && !seen.has(clean.toLowerCase()) && merged.length < 20) {
+        seen.add(clean.toLowerCase());
+        merged.push(clean);
+      }
+    }
+    const nextStr = merged.join(', ');
+    setTagsText(nextStr);
+    tagsTextRef.current = nextStr;
+    updateDraftAndAutoSave((prev) => ({ ...prev, tags: merged }), true);
   };
 
   return (
@@ -979,6 +1070,144 @@ export const NotesStudio: React.FC<NotesStudioProps> = ({
                   )}
                 </div>
               </div>
+            </div>
+
+            {/* AI Note Assistant Bar */}
+            <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  AI Note Assistant
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'summarize', label: 'Summarize' },
+                      { id: 'checklist', label: 'Action Checklist' },
+                      { id: 'expand', label: 'Expand Draft' },
+                      { id: 'extract_entities', label: 'Extract to Canvas' },
+                    ] as const
+                  ).map((btn) => (
+                    <button
+                      key={btn.id}
+                      type="button"
+                      disabled={Boolean(aiActionLoading)}
+                      onClick={() => runNoteAiAssist(btn.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      {aiActionLoading === btn.id && <Loader2 className="w-3 h-3 animate-spin" />}
+                      {btn.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {aiError && (
+                <p className="text-xs text-red-600 dark:text-red-400">{aiError}</p>
+              )}
+
+              {aiResult && (
+                <div className="rounded-lg border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 p-3 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold capitalize text-slate-700 dark:text-slate-200">
+                      AI Result ({aiResult.action.replace('_', ' ')})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setAiResult(null)}
+                      className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {aiResult.data.resultText && (
+                    <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 whitespace-pre-wrap leading-relaxed max-h-48 overflow-y-auto">
+                      {aiResult.data.resultText}
+                    </div>
+                  )}
+
+                  {aiResult.data.checklistItems.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-medium text-slate-500">
+                        Suggested Checklist ({aiResult.data.checklistItems.length})
+                      </div>
+                      <ul className="list-disc pl-4 space-y-0.5 text-slate-700 dark:text-slate-300">
+                        {aiResult.data.checklistItems.map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {aiResult.data.extractedNodes.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-medium text-slate-500">
+                        Extracted Canvas Entities ({aiResult.data.extractedNodes.length})
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {aiResult.data.extractedNodes.map((n, idx) => (
+                          <span
+                            key={idx}
+                            className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-medium"
+                          >
+                            {n.label}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {aiResult.data.resultText && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => applyAiBody('append')}
+                          className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700"
+                        >
+                          Append to Note
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyAiBody('replace')}
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          Replace Body
+                        </button>
+                      </>
+                    )}
+                    {aiResult.data.checklistItems.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={applyAiChecklistItems}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-medium hover:bg-emerald-700"
+                      >
+                        Add {aiResult.data.checklistItems.length} Checklist Tasks
+                      </button>
+                    )}
+                    {aiResult.data.suggestedTags.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={applyAiTags}
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Merge Tags ({aiResult.data.suggestedTags.length})
+                      </button>
+                    )}
+                    {aiResult.data.extractedNodes.length > 0 && onSpawnAiNodes && (
+                      <button
+                        type="button"
+                        onClick={() => onSpawnAiNodes(aiResult.data.extractedNodes)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        Add {aiResult.data.extractedNodes.length} Nodes to Canvas
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Markdown Quick-Format Bar & Body */}

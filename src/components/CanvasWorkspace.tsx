@@ -10,8 +10,10 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  ClipboardPaste,
   Columns3,
   Copy,
+  CopyPlus,
   Eraser,
   Eye,
   EyeOff,
@@ -40,6 +42,7 @@ import {
   Shield,
   SlidersHorizontal,
   Smile,
+  Sparkles,
   Spline,
   Square,
   StickyNote as StickyIcon,
@@ -103,6 +106,8 @@ import {
   parseEmbedVideoUrl,
 } from '../lib/mediaStore';
 import { makeSafeId } from '../lib/firestoreSync';
+import { cloneSubgraphSelection } from '../lib/nodeClone';
+import { AIGraphStudioModal } from './AIGraphStudioModal';
 
 interface CanvasWorkspaceProps {
   board: WorkspaceBoard;
@@ -346,7 +351,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [pdfIncludeSummary, setPdfIncludeSummary] = useState(true);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [showDiagramStudio, setShowDiagramStudio] = useState(false);
+  const [showAiStudio, setShowAiStudio] = useState(false);
   const [showIconTray, setShowIconTray] = useState(false);
+  const clipboardRef = useRef<{
+    nodes: GraphNode[];
+    edges: GraphEdge[];
+    stickies: StickyNote[];
+    pasteCount: number;
+  } | null>(null);
+  const [clipboardCount, setClipboardCount] = useState(0);
   const [mediaStudioState, setMediaStudioState] = useState<{
     mode: 'insert' | 'edit';
     tab: MediaDataTab;
@@ -567,6 +580,22 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'u' && selectedNodeIds.length > 0) {
         e.preventDefault();
         applyTextStyleToSelectedNodes({ underline: !firstSelectedNode?.underline });
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
+        const activeTextSelection = window.getSelection()?.toString();
+        if (!activeTextSelection && (selectedNodeIds.length > 0 || selectedStickyId)) {
+          e.preventDefault();
+          handleCopySelection();
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') {
+        if (clipboardRef.current) {
+          e.preventDefault();
+          handlePasteSelection();
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'd') {
+        if (selectedNodeIds.length > 0 || selectedStickyId) {
+          e.preventDefault();
+          handleDuplicateSelected();
+        }
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         handleDeleteSelected();
       } else if (e.key === 'Escape') {
@@ -678,6 +707,90 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     onSelectionChange([], null, null);
     onCommitGraph(next, true);
   }, [onCommitGraph, onSelectionChange, selectedEdgeId, selectedNodeIds, selectedStickyId]);
+
+  const handleCopySelection = useCallback(() => {
+    const g = liveGraphRef.current;
+    const selNodes = g.nodes.filter((n) => selectedNodeIds.includes(n.id));
+    const selStickies = selectedStickyId
+      ? g.stickies.filter((s) => s.id === selectedStickyId)
+      : [];
+    if (selNodes.length === 0 && selStickies.length === 0) return;
+    const copiedIds = new Set([...selNodes.map((n) => n.id), ...selStickies.map((s) => s.id)]);
+    const internalEdges = g.edges.filter((e) => copiedIds.has(e.a) && copiedIds.has(e.b));
+    const snapshot = cloneSubgraphSelection(selNodes, internalEdges, selStickies, { dx: 0, dy: 0 });
+    clipboardRef.current = {
+      nodes: snapshot.nodes,
+      edges: snapshot.edges,
+      stickies: snapshot.stickies,
+      pasteCount: 0,
+    };
+    const total = snapshot.nodes.length + snapshot.stickies.length;
+    setClipboardCount(total);
+    onNotify?.(
+      `Copied ${snapshot.nodes.length > 0 ? `${snapshot.nodes.length} node(s)` : 'sticky note'} with all styles & data.`
+    );
+  }, [onNotify, selectedNodeIds, selectedStickyId]);
+
+  const handlePasteSelection = useCallback(() => {
+    const clip = clipboardRef.current;
+    if (!clip) return;
+    const nextPasteIndex = clip.pasteCount + 1;
+    clip.pasteCount = nextPasteIndex;
+    const step = 34 * ((nextPasteIndex - 1) % 6 + 1);
+    const cloned = cloneSubgraphSelection(clip.nodes, clip.edges, clip.stickies, {
+      dx: step,
+      dy: step,
+      pageId: activePageId,
+    });
+    const g = liveGraphRef.current;
+    const next: GraphDocument = {
+      ...g,
+      nodes: [...g.nodes, ...cloned.nodes],
+      edges: [...g.edges, ...cloned.edges],
+      stickies: [...g.stickies, ...cloned.stickies],
+    };
+    liveGraphRef.current = next;
+    onSelectionChange(
+      cloned.nodes.map((n) => n.id),
+      null,
+      cloned.nodes.length === 0 ? cloned.stickies[0]?.id ?? null : null
+    );
+    onCommitGraph(next, true);
+    onNotify?.(`Pasted ${cloned.nodes.length + cloned.stickies.length} item(s).`);
+  }, [activePageId, onCommitGraph, onNotify, onSelectionChange]);
+
+  const handleDuplicateSelected = useCallback(() => {
+    const g = liveGraphRef.current;
+    const selNodes = g.nodes.filter((n) => selectedNodeIds.includes(n.id));
+    const selStickies = selectedStickyId
+      ? g.stickies.filter((s) => s.id === selectedStickyId)
+      : [];
+    if (selNodes.length === 0 && selStickies.length === 0) return;
+
+    const selIds = new Set([...selNodes.map((n) => n.id), ...selStickies.map((s) => s.id)]);
+    const internalEdges = g.edges.filter((e) => selIds.has(e.a) && selIds.has(e.b));
+    const cloned = cloneSubgraphSelection(selNodes, internalEdges, selStickies, {
+      dx: 38,
+      dy: 38,
+      pageId: activePageId,
+    });
+    const next: GraphDocument = {
+      ...g,
+      nodes: [...g.nodes, ...cloned.nodes],
+      edges: [...g.edges, ...cloned.edges],
+      stickies: [...g.stickies, ...cloned.stickies],
+    };
+    liveGraphRef.current = next;
+    onSelectionChange(
+      cloned.nodes.map((n) => n.id),
+      null,
+      cloned.nodes.length === 0 ? cloned.stickies[0]?.id ?? null : null
+    );
+    onCommitGraph(next, true);
+    onNotify?.(
+      `Duplicated ${cloned.nodes.length > 0 ? `${cloned.nodes.length} node(s)` : 'sticky note'} with all properties.`
+    );
+  }, [activePageId, onCommitGraph, onNotify, onSelectionChange, selectedNodeIds, selectedStickyId]);
 
   const snapCoord = (v: number) => {
     const { gridSnap, gridSize } = liveGraphRef.current.settings;
@@ -4553,6 +4666,102 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         />
       )}
 
+      {/* AI Graph Studio Modal (Generate Diagrams & Analyze Topology) */}
+      {showAiStudio && (
+        <AIGraphStudioModal
+          boardTitle={board.title}
+          currentGraph={graph}
+          onImportDiagram={handleImportDiagram}
+          onAddSuggestedNode={(spec) => {
+            const g = liveGraphRef.current;
+            const now = Date.now();
+            const center = getViewportWorldCenter();
+            const anchor = spec.connectToNodeLabel
+              ? g.nodes.find((n) => n.text.toLowerCase() === spec.connectToNodeLabel!.toLowerCase())
+              : undefined;
+            const nid = makeSafeId('ain');
+            const newNode: GraphNode = {
+              id: nid,
+              pageId: activePageId,
+              x: Math.round((anchor ? anchor.x + 210 : center.x + (Math.random() - 0.5) * 140)),
+              y: Math.round((anchor ? anchor.y + 40 : center.y + (Math.random() - 0.5) * 100)),
+              w: Math.max(150, Math.min(220, spec.label.length * 7 + 44)),
+              h: 60,
+              text: spec.label,
+              shape: (spec.shape || 'rounded') as NodeShape,
+              color: '#dbeafe',
+              tags: ['ai-suggested'],
+              metadata: { reason: 'AI Graph Analyst suggestion' },
+              layer: 'Data',
+              createdAt: now,
+              updatedAt: now,
+            };
+            const newEdges: GraphEdge[] = anchor
+              ? [
+                  {
+                    id: makeSafeId('aie'),
+                    pageId: activePageId,
+                    a: anchor.id,
+                    b: nid,
+                    label: 'related',
+                    color: '#2563eb',
+                    width: 1.8,
+                    arrow: 'forward',
+                    type: 'curved',
+                    lineStyle: 'solid',
+                    weight: 1,
+                    layer: 'Data',
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                ]
+              : [];
+            const next: GraphDocument = {
+              ...g,
+              nodes: [...g.nodes, newNode],
+              edges: [...g.edges, ...newEdges],
+            };
+            liveGraphRef.current = next;
+            onSelectionChange([nid], null, null);
+            onCommitGraph(next, true);
+            onNotify?.(`Added suggested node "${newNode.text}".`);
+          }}
+          onAddSuggestedEdge={(spec) => {
+            const g = liveGraphRef.current;
+            const src = g.nodes.find((n) => n.text.toLowerCase() === spec.fromLabel.toLowerCase());
+            const dst = g.nodes.find((n) => n.text.toLowerCase() === spec.toLabel.toLowerCase());
+            if (!src || !dst) {
+              onNotify?.('Could not match both nodes on active page.');
+              return;
+            }
+            const now = Date.now();
+            const newEdge: GraphEdge = {
+              id: makeSafeId('aie'),
+              pageId: activePageId,
+              a: src.id,
+              b: dst.id,
+              label: spec.label || '',
+              color: '#2563eb',
+              width: 1.8,
+              arrow: 'forward',
+              type: 'curved',
+              lineStyle: 'solid',
+              weight: 1,
+              layer: 'Data',
+              createdAt: now,
+              updatedAt: now,
+            };
+            const next: GraphDocument = { ...g, edges: [...g.edges, newEdge] };
+            liveGraphRef.current = next;
+            onSelectionChange([], newEdge.id, null);
+            onCommitGraph(next, true);
+            onNotify?.(`Connected "${src.text}" → "${dst.text}".`);
+          }}
+          onNotify={(msg) => onNotify?.(msg)}
+          onClose={() => setShowAiStudio(false)}
+        />
+      )}
+
       {/* Media & Data Studio Modal (Insert or Edit Photo, Video, Table, Chart) */}
       {mediaStudioState && (
         <MediaDataStudioModal
@@ -4699,6 +4908,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           </button>
 
           <button
+            type="button"
+            onClick={() => setShowAiStudio(true)}
+            title="AI Graph Studio — Generate Diagrams & Analyze Graph"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              showAiStudio
+                ? 'bg-blue-600 text-white'
+                : 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">AI Studio</span>
+          </button>
+
+          <button
             onClick={() => setMultiMode((m) => !m)}
             title="Toggle Multi-Select"
             className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
@@ -4710,8 +4933,42 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             Multi
           </button>
 
+          {clipboardCount > 0 && (
+            <button
+              type="button"
+              onClick={handlePasteSelection}
+              title={`Paste ${clipboardCount} copied node(s) with all properties (Ctrl+V)`}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 whitespace-nowrap shrink-0"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5" />
+              <span>Paste ({clipboardCount})</span>
+            </button>
+          )}
+
           {hasSelection && (
             <>
+              {(selectedNodeIds.length > 0 || selectedStickyId !== null) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleDuplicateSelected}
+                    title="Duplicate selected preserving all styles, icons & data (Ctrl+D)"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+                  >
+                    <CopyPlus className="w-3.5 h-3.5" />
+                    <span>Duplicate</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopySelection}
+                    title="Copy selected node(s) (Ctrl+C)"
+                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span className="hidden md:inline">Copy</span>
+                  </button>
+                </>
+              )}
               {selectedNodeIds.length > 0 && (
                 <button
                   type="button"
@@ -4734,7 +4991,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               <button
                 onClick={inspectActiveSelection}
                 title="Inspect Selected Element"
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:bg-amber-100"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:bg-amber-100 whitespace-nowrap shrink-0"
               >
                 <SlidersHorizontal className="w-3.5 h-3.5" />
                 <span>Inspect</span>
@@ -4742,7 +4999,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               <button
                 onClick={handleDeleteSelected}
                 title="Delete Selected"
-                className="p-1.5 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+                className="p-1.5 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 shrink-0"
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>

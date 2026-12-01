@@ -350,6 +350,17 @@ export interface WorkspacePrivacyConfig {
   updatedAt: number;
 }
 
+export interface FormulaSheetRecord {
+  id: string;
+  ownerId: string;
+  boardId: string;
+  pageId: string;
+  sheetKey: string;
+  cells: Record<string, string>;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export type AppSection = 'workspaces' | 'canvas' | 'notes' | 'utilities';
 export type UtilitySubTab = 'algos' | 'osint' | 'formulas' | 'settings';
 

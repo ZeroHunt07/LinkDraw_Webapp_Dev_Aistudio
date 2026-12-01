@@ -144,7 +144,7 @@ function resolveFunctionsAndRefs(
 
   // Replace function calls inside expression
   let out = input;
-  const fnPattern = /\b(SUM|AVERAGE|AVG|MIN|MAX|COUNT|NODE|GRAPH)\(([^()]*)\)/gi;
+  const fnPattern = /\b(SUM|AVERAGE|AVG|MIN|MAX|COUNT|ROUND|ABS|NODE|GRAPH)\(([^()]*)\)/gi;
   let guard = 0;
   while (fnPattern.test(out) && guard < 20) {
     guard++;
@@ -160,7 +160,14 @@ function resolveFunctionsAndRefs(
         if (metric === 'density') return telemetry.density.toFixed(3);
         if (metric === 'clusters') return String(telemetry.clusters);
         if (metric === 'cycles') return String(telemetry.cycleCount);
-        if (metric === 'avgdegree') return telemetry.avgDegree.toFixed(2);
+        if (metric === 'avgdegree' || metric === 'avg_degree') return telemetry.avgDegree.toFixed(2);
+        if (metric === 'avg_weight' || metric === 'avgweight') {
+          const avgW =
+            edges.length > 0
+              ? edges.reduce((s, e) => s + (Number(e.weight) || 1), 0) / edges.length
+              : 0;
+          return avgW.toFixed(2);
+        }
         return '0';
       }
 
@@ -172,6 +179,10 @@ function resolveFunctionsAndRefs(
         );
         if (!found) return '0';
         if (prop === 'progress') return String(found.progress ?? 0);
+        if (prop === 'degree') {
+          const deg = edges.filter((e) => e.a === found.id || e.b === found.id).length;
+          return String(deg);
+        }
         if (prop === 'w' || prop === 'width') return String(found.w);
         if (prop === 'h' || prop === 'height') return String(found.h);
         if (prop === 'x') return String(Math.round(found.x));
@@ -182,6 +193,17 @@ function resolveFunctionsAndRefs(
           return Number.isNaN(Number(mv)) ? `"${mv}"` : String(Number(mv));
         }
         return `"${found.text}"`;
+      }
+
+      if (fn === 'ROUND') {
+        const val = Number(evalExpression(args[0] ?? '0', grid, nodes, edges, visiting));
+        const digits = Math.max(0, Math.min(8, Math.round(Number(evalExpression(args[1] ?? '0', grid, nodes, edges, visiting)) || 0)));
+        return Number.isFinite(val) ? String(Number(val.toFixed(digits))) : '0';
+      }
+
+      if (fn === 'ABS') {
+        const val = Number(evalExpression(args[0] ?? '0', grid, nodes, edges, visiting));
+        return Number.isFinite(val) ? String(Math.abs(val)) : '0';
       }
 
       // Range / numeric aggregate functions

@@ -158,6 +158,21 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "boardId", "locked", "blurImages", "createdAt", "updatedAt"]
+    },
+    "FormulaSheet": {
+      "title": "FormulaSheet",
+      "description": "User-private persistent formula data sheet scoped by boardId and pageId",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "boardId": { "type": "string", "maxLength": 128 },
+        "pageId": { "type": "string", "maxLength": 128 },
+        "sheetKey": { "type": "string", "minLength": 1, "maxLength": 260 },
+        "cells": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "boardId", "pageId", "sheetKey", "cells", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -192,6 +207,10 @@
     "/users/{userId}/workspace_locks/{boardId}": {
       "schema": { "$ref": "#/entities/WorkspaceLock" },
       "description": "User-private workspace privacy lock and image blur preferences"
+    },
+    "/users/{userId}/formula_sheets/{sheetId}": {
+      "schema": { "$ref": "#/entities/FormulaSheet" },
+      "description": "User-private persistent formula data sheets per workspace page"
     }
   }
 }

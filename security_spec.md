@@ -6,7 +6,7 @@
 3. Access to `/collab_boards/{boardId}` subcollections (`elements`, `presence`, `comments`) requires `request.auth.uid` to be present in the parent board's `memberUids` array (`get()` Master Gate).
 4. `BoardPresence` documents at `/presence/{memberUid}` can only be written by the user whose UID matches `{memberUid}` and `uid == request.auth.uid`.
 5. `BoardComment` documents require `authorId == request.auth.uid` on creation; only the author or board owner can edit or delete them.
-6. `PersonalBoard`, `StudioNote`, and `WorkspaceLock` documents under `/users/{userId}/...` are strictly private to `request.auth.uid == userId`, with `ownerId`, `boardId` (on locks), and `createdAt` immutable after creation.
+6. `PersonalBoard`, `StudioNote`, `WorkspaceLock`, and `FormulaSheet` documents under `/users/{userId}/...` are strictly private to `request.auth.uid == userId`, with `ownerId`, `boardId` (on locks/sheets), `pageId`, `sheetKey`, and `createdAt` immutable after creation.
 7. All `createdAt` and `updatedAt` timestamps must equal `request.time`, and `createdAt` / `ownerId` / `authorId` are immutable after creation.
 
 ## 2. The "Dirty Dozen" Attack Payloads

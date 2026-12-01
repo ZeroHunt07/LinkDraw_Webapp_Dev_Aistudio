@@ -173,6 +173,18 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidFormulaSheet(data) {
+      return data.keys().hasAll(['ownerId', 'boardId', 'pageId', 'sheetKey', 'cells', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'boardId', 'pageId', 'sheetKey', 'cells', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.boardId is string && data.boardId.size() <= 128
+        && data.pageId is string && data.pageId.size() <= 128
+        && data.sheetKey is string && data.sheetKey.size() >= 1 && data.sheetKey.size() <= 260
+        && data.cells is map && data.cells.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collab Board Action Helpers ---
     function isBoardOwnerUpdate() {
       return existing().ownerId == request.auth.uid
@@ -457,6 +469,32 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['locked', 'passcodeHash', 'blurImages', 'updatedAt']);
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(boardId) && request.auth.uid == userId;
+      }
+
+      match /formula_sheets/{sheetId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(sheetId) && request.auth.uid == userId;
+        allow list: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(sheetId)
+          && request.auth.uid == userId
+          && isValidFormulaSheet(incoming())
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(sheetId)
+          && request.auth.uid == userId
+          && isValidFormulaSheet(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().boardId == existing().boardId
+          && incoming().pageId == existing().pageId
+          && incoming().sheetKey == existing().sheetKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['cells', 'updatedAt']);
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(sheetId) && request.auth.uid == userId;
       }
     }
   }

@@ -14,6 +14,7 @@ import type {
   AppSection,
   BoardComment,
   CollabPresence,
+  FormulaSheetRecord,
   FreehandStroke,
   GraphDocument,
   GraphEdge,
@@ -35,6 +36,7 @@ import {
   createCollabBoard,
   createPersonalBoard,
   deleteBoardComment,
+  deleteUserFormulaSheet,
   deleteUserNote,
   deleteWorkspaceBoard,
   deleteWorkspaceLockConfig,
@@ -45,6 +47,7 @@ import {
   removeCollabMember,
   renameCollabBoard,
   savePersonalBoardGraph,
+  saveUserFormulaSheet,
   saveUserNote,
   saveWorkspaceLockConfig,
   subscribeBoardComments,
@@ -52,12 +55,14 @@ import {
   subscribeCollabElements,
   subscribePersonalBoards,
   subscribePresence,
+  subscribeUserFormulaSheets,
   subscribeUserNotes,
   subscribeWorkspaceLocks,
   syncCollabElementDiff,
   updateCollabBoardSettings,
   upsertPresence,
 } from './lib/firestoreSync';
+import { cloneGraphNodeWithFeatures } from './lib/nodeClone';
 import {
   createStarterTemplate,
   DEFAULT_LAYERS,
@@ -124,6 +129,7 @@ function LinkDrawApp() {
   const [collabBoards, setCollabBoards] = useState<WorkspaceBoard[]>([]);
   const [personalBoards, setPersonalBoards] = useState<WorkspaceBoard[]>([]);
   const [notes, setNotes] = useState<NoteRecord[]>([]);
+  const [formulaSheets, setFormulaSheets] = useState<Record<string, FormulaSheetRecord>>({});
   const [workspaceLocks, setWorkspaceLocks] = useState<Record<string, WorkspacePrivacyConfig>>({});
   const [unlockedBoardIds, setUnlockedBoardIds] = useState<Set<string>>(() => new Set());
   const [lockSetupBoard, setLockSetupBoard] = useState<WorkspaceBoard | null>(null);
@@ -250,6 +256,7 @@ function LinkDrawApp() {
       setCollabBoards([]);
       setPersonalBoards([]);
       setNotes([]);
+      setFormulaSheets({});
       setWorkspaceLocks({});
       setUnlockedBoardIds(new Set());
       setLockSetupBoard(null);
@@ -259,11 +266,13 @@ function LinkDrawApp() {
     const unsubCollab = subscribeCollabBoards(user.uid, setCollabBoards);
     const unsubPersonal = subscribePersonalBoards(user.uid, setPersonalBoards);
     const unsubNotes = subscribeUserNotes(user.uid, setNotes);
+    const unsubSheets = subscribeUserFormulaSheets(user.uid, setFormulaSheets);
     const unsubLocks = subscribeWorkspaceLocks(user.uid, setWorkspaceLocks);
     return () => {
       unsubCollab();
       unsubPersonal();
       unsubNotes();
+      unsubSheets();
       unsubLocks();
     };
   }, [user]);
@@ -1431,6 +1440,40 @@ function LinkDrawApp() {
                 notify('Node created, but linking note failed to sync.');
               }
             }}
+            onSpawnAiNodes={(specs) => {
+              if (!activeBoard) {
+                notify('Open a workspace first to add extracted nodes onto its canvas.');
+                return;
+              }
+              const now = Date.now();
+              const spawned: GraphNode[] = specs.map((spec, idx) => {
+                const angle = (2 * Math.PI * idx) / Math.max(1, specs.length);
+                const radius = 160 + (idx % 2) * 50;
+                return {
+                  id: makeSafeId('ain'),
+                  pageId: effectivePageId,
+                  x: Math.round(Math.cos(angle) * radius),
+                  y: Math.round(Math.sin(angle) * radius),
+                  w: Math.max(150, Math.min(230, spec.label.length * 7 + 44)),
+                  h: 58,
+                  text: spec.label,
+                  shape: (spec.shape || 'rounded') as GraphNode['shape'],
+                  color: '#dbeafe',
+                  tags: spec.tags ?? [],
+                  metadata: { source: 'Notes AI Extraction' },
+                  layer: 'Data',
+                  createdAt: now,
+                  updatedAt: now,
+                };
+              });
+              commitPageGraph(
+                { ...activePageGraph, nodes: [...activePageGraph.nodes, ...spawned] },
+                true
+              );
+              setSelectedNodeIds(spawned.map((n) => n.id));
+              setSection('canvas');
+              notify(`Added ${spawned.length} extracted node(s) to canvas.`);
+            }}
           />
         )}
 
@@ -1444,33 +1487,52 @@ function LinkDrawApp() {
         )}
 
         {section === 'utilities' &&
-          (utilitySubTab === 'settings' || !activeBoard || !activeBoardLocked) && (
-          <UtilitiesSuite
-            activeSubTab={utilitySubTab}
-            onSubTabChange={setUtilitySubTab}
-            boardTitle={activeBoard?.title ?? 'No Active Board'}
-            worksheetKey={`${activeBoardId ?? 'none'}::${effectivePageId}`}
-            graph={activePageGraph}
-            fullGraph={graph}
-            theme={theme}
-            userId={user.uid}
-            userEmail={user.email || ''}
-            userName={user.displayName || 'LinkDraw Analyst'}
-            onChangeTheme={setTheme}
-            onUpdateGraph={commitPageGraph}
-            onHighlightElements={(nIds, eIds) => {
-              setHighlightedNodeIds(new Set(nIds));
-              setHighlightedEdgeIds(new Set(eIds));
-              if (nIds.length > 0) {
-                const first = activePageGraph.nodes.find((n) => n.id === nIds[0]);
-                if (first) setFocusRequest({ x: first.x, y: first.y, ts: Date.now() });
-              }
-            }}
-            onFocusNodeOrEdge={focusNodeOrEdgeOnCanvas}
-            onSignOut={() => signOutUser()}
-            onNotify={notify}
-          />
-        )}
+          (utilitySubTab === 'settings' || !activeBoard || !activeBoardLocked) && (() => {
+            const activeSheetBoardId = activeBoardId ?? 'none';
+            const activeSheetKey = `${activeSheetBoardId}::${effectivePageId}`;
+            const savedCells = formulaSheets[activeSheetKey]?.cells ?? {};
+            return (
+              <UtilitiesSuite
+                activeSubTab={utilitySubTab}
+                onSubTabChange={setUtilitySubTab}
+                boardId={activeSheetBoardId}
+                pageId={effectivePageId}
+                boardTitle={activeBoard?.title ?? 'No Active Board'}
+                worksheetKey={activeSheetKey}
+                savedFormulaCells={savedCells}
+                onSaveFormulaSheet={async (sBoardId, sPageId, sKey, cells) => {
+                  await saveUserFormulaSheet(user.uid, {
+                    boardId: sBoardId,
+                    pageId: sPageId,
+                    sheetKey: sKey,
+                    cells,
+                  });
+                }}
+                onDeleteFormulaSheet={async (sBoardId, sPageId) => {
+                  await deleteUserFormulaSheet(user.uid, sBoardId, sPageId);
+                }}
+                graph={activePageGraph}
+                fullGraph={graph}
+                theme={theme}
+                userId={user.uid}
+                userEmail={user.email || ''}
+                userName={user.displayName || 'LinkDraw Analyst'}
+                onChangeTheme={setTheme}
+                onUpdateGraph={commitPageGraph}
+                onHighlightElements={(nIds, eIds) => {
+                  setHighlightedNodeIds(new Set(nIds));
+                  setHighlightedEdgeIds(new Set(eIds));
+                  if (nIds.length > 0) {
+                    const first = activePageGraph.nodes.find((n) => n.id === nIds[0]);
+                    if (first) setFocusRequest({ x: first.x, y: first.y, ts: Date.now() });
+                  }
+                }}
+                onFocusNodeOrEdge={focusNodeOrEdgeOnCanvas}
+                onSignOut={() => signOutUser()}
+                onNotify={notify}
+              />
+            );
+          })()}
       </main>
 
       {/* Mobile Bottom Navigation Bar */}
@@ -1533,6 +1595,24 @@ function LinkDrawApp() {
               },
               true
             );
+          }}
+          onDuplicate={(source) => {
+            const duplicate = cloneGraphNodeWithFeatures(source, {
+              dx: 40,
+              dy: 40,
+              pageId: effectivePageId,
+            });
+            commitPageGraph(
+              {
+                ...activePageGraph,
+                nodes: [...activePageGraph.nodes, duplicate],
+              },
+              true
+            );
+            setSelectedNodeIds([duplicate.id]);
+            setSelectedEdgeId(null);
+            setSelectedStickyId(null);
+            notify(`Duplicated "${duplicate.text || 'node'}" with all features.`);
           }}
           onDelete={(id) => {
             commitPageGraph(
