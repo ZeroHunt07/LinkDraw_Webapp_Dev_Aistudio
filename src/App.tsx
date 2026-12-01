@@ -124,6 +124,13 @@ function LinkDrawApp() {
     const saved = localStorage.getItem('linkdraw_theme');
     return saved === 'dark' || saved === 'high_contrast' ? saved : 'light';
   });
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    const handleQuota = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handleQuota);
+    return () => window.removeEventListener('gmp-quota-exceeded', handleQuota);
+  }, []);
 
   // Workspaces & Notes from Firestore
   const [collabBoards, setCollabBoards] = useState<WorkspaceBoard[]>([]);
@@ -1280,7 +1287,34 @@ function LinkDrawApp() {
       </aside>
 
       {/* Main Content Area */}
-      <main className="flex-1 min-w-0 min-h-0 relative overflow-hidden">
+      <main className="flex-1 min-w-0 min-h-0 relative overflow-hidden flex flex-col">
+        {gmpQuotaExceeded && (
+          <div
+            role="status"
+            className="sticky top-0 z-50 px-4 py-2 bg-amber-100 dark:bg-amber-950 border-b border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-100 text-xs flex items-center justify-between gap-3 shrink-0"
+          >
+            <span>
+              Google Maps Platform quota reached. If you are the app owner, visit{' '}
+              <a
+                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-semibold hover:text-amber-800 dark:hover:text-amber-200"
+              >
+                maps developer site
+              </a>{' '}
+              for instructions to update your account.
+            </span>
+            <button
+              type="button"
+              onClick={() => setGmpQuotaExceeded(false)}
+              className="px-2 py-0.5 rounded border border-amber-400/60 hover:bg-amber-200/60 dark:hover:bg-amber-900/60 text-[11px] font-medium shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+        <div className="flex-1 min-w-0 min-h-0 relative overflow-hidden">
         {section === 'workspaces' && (
           <WorkspacesHome
             uid={user.uid}
@@ -1544,6 +1578,7 @@ function LinkDrawApp() {
               />
             );
           })()}
+        </div>
       </main>
 
       {/* Mobile Bottom Navigation Bar */}

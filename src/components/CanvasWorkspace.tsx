@@ -6,6 +6,7 @@ import {
   Atom,
   BarChart3,
   Bold,
+  CalendarDays,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -26,6 +27,7 @@ import {
   Layers,
   Lock,
   Map as MapIcon,
+  MapPin,
   Maximize2,
   MessageSquare,
   MoreVertical,
@@ -86,6 +88,8 @@ import {
 } from '../lib/geometry';
 import {
   drawArrowhead,
+  drawCalendarNodeContent,
+  drawMapNodeContent,
   drawMediaNodeContent,
   drawNodeLabelAndIcon,
   drawNodeShape,
@@ -1021,6 +1025,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       setMediaStudioState({ mode: 'edit', tab: 'video', node });
     } else if (node.shape === 'table') {
       setMediaStudioState({ mode: 'edit', tab: 'table', node });
+    } else if (node.shape === 'calendar') {
+      setMediaStudioState({ mode: 'edit', tab: 'calendar', node });
+    } else if (node.shape === 'map') {
+      setMediaStudioState({ mode: 'edit', tab: 'map', node });
     } else if (
       node.shape === 'bar_chart' ||
       node.shape === 'line_chart' ||
@@ -1775,6 +1783,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         } else if (
           hitNode.shape === 'image' ||
           hitNode.shape === 'table' ||
+          hitNode.shape === 'calendar' ||
+          hitNode.shape === 'map' ||
           hitNode.shape === 'bar_chart' ||
           hitNode.shape === 'line_chart' ||
           hitNode.shape === 'pie_chart' ||
@@ -2629,6 +2639,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               });
             } else if (node.shape === 'table' && node.tableData) {
               drawTableContent(ctx, node, theme);
+            } else if (node.shape === 'calendar') {
+              drawCalendarNodeContent(ctx, node, theme);
+            } else if (node.shape === 'map') {
+              drawMapNodeContent(ctx, node, theme);
             } else if (!isDynamicChart) {
               drawNodeLabelAndIcon(ctx, node, theme);
             }
@@ -4487,7 +4501,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           </div>
         )}
 
-      {/* Selected Rich Media / Table / Chart Quick Data Edit Bar */}
+      {/* Selected Rich Media / Table / Chart / Calendar / Map Quick Data Edit Bar */}
       {tool === 'select' &&
         !inlineTextEdit &&
         !showIconTray &&
@@ -4495,6 +4509,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         (firstSelectedNode.shape === 'image' ||
           firstSelectedNode.shape === 'video' ||
           firstSelectedNode.shape === 'table' ||
+          firstSelectedNode.shape === 'calendar' ||
+          firstSelectedNode.shape === 'map' ||
           firstSelectedNode.shape === 'bar_chart' ||
           firstSelectedNode.shape === 'line_chart' ||
           firstSelectedNode.shape === 'pie_chart' ||
@@ -4508,6 +4524,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   <Film className="w-3.5 h-3.5" />
                 ) : firstSelectedNode.shape === 'table' ? (
                   <TableIcon className="w-3.5 h-3.5" />
+                ) : firstSelectedNode.shape === 'calendar' ? (
+                  <CalendarDays className="w-3.5 h-3.5" />
+                ) : firstSelectedNode.shape === 'map' ? (
+                  <MapPin className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
                 ) : (
                   <BarChart3 className="w-3.5 h-3.5" />
                 )}
@@ -4518,6 +4538,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                     ? 'Video'
                     : firstSelectedNode.shape === 'table'
                     ? 'Table'
+                    : firstSelectedNode.shape === 'calendar'
+                    ? `Calendar (${firstSelectedNode.calendarData?.events?.length ?? 0})`
+                    : firstSelectedNode.shape === 'map'
+                    ? `Map (${firstSelectedNode.mapData?.locations?.length ?? 0} pins)`
                     : 'Chart / Graph'}
                 </span>
               </span>
@@ -4541,6 +4565,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                     ? 'Edit Video'
                     : firstSelectedNode.shape === 'table'
                     ? 'Edit Table Data'
+                    : firstSelectedNode.shape === 'calendar'
+                    ? 'Open Calendar & Events'
+                    : firstSelectedNode.shape === 'map'
+                    ? 'Open Map & Locations'
                     : 'Edit Chart Data'}
                 </span>
               </button>
@@ -4764,7 +4792,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         />
       )}
 
-      {/* Media & Data Studio Modal (Insert or Edit Photo, Video, Table, Chart) */}
+      {/* Media & Data Studio Modal (Insert or Edit Photo, Video, Table, Chart, Calendar, Map) */}
       {mediaStudioState && (
         <MediaDataStudioModal
           mode={mediaStudioState.mode}
@@ -4773,9 +4801,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           defaultCenter={getViewportWorldCenter()}
           onInsertNode={(newNode) => {
             const g = liveGraphRef.current;
-            const next: GraphDocument = { ...g, nodes: [...g.nodes, newNode] };
+            const nodeWithPage: GraphNode = { ...newNode, pageId: newNode.pageId || activePageId };
+            const next: GraphDocument = { ...g, nodes: [...g.nodes, nodeWithPage] };
             liveGraphRef.current = next;
-            onSelectionChange([newNode.id], null, null);
+            onSelectionChange([nodeWithPage.id], null, null);
             onCommitGraph(next, true);
             setTool('select');
           }}
@@ -4786,6 +4815,23 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               nodes: g.nodes.map((n) => (n.id === updatedNode.id ? updatedNode : n)),
             };
             liveGraphRef.current = next;
+            onCommitGraph(next, true);
+          }}
+          onSpawnSubNodes={(subNodes, subEdges) => {
+            const g = liveGraphRef.current;
+            const withPageNodes = subNodes.map((n) => ({ ...n, pageId: n.pageId || activePageId }));
+            const withPageEdges = subEdges.map((e) => ({ ...e, pageId: e.pageId || activePageId }));
+            const next: GraphDocument = {
+              ...g,
+              nodes: [...g.nodes, ...withPageNodes],
+              edges: [...g.edges, ...withPageEdges],
+            };
+            liveGraphRef.current = next;
+            onSelectionChange(
+              withPageNodes.map((n) => n.id),
+              null,
+              null
+            );
             onCommitGraph(next, true);
           }}
           onSendToOsint={onSendToOsint}
@@ -4885,15 +4931,45 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => setMediaStudioState({ mode: 'insert', tab: 'photo' })}
-            title="Insert Photo, Video, Table or Graph / Chart"
+            title="Insert Photo, Video, Table, Graph, Calendar or Map"
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              mediaStudioState?.mode === 'insert'
+              mediaStudioState?.mode === 'insert' &&
+              mediaStudioState.tab !== 'calendar' &&
+              mediaStudioState.tab !== 'map'
                 ? 'bg-emerald-600 text-white'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
             <ImagePlus className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Insert</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMediaStudioState({ mode: 'insert', tab: 'calendar' })}
+            title="Insert Interactive Calendar & Schedule"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              mediaStudioState?.mode === 'insert' && mediaStudioState.tab === 'calendar'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <CalendarDays className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Calendar</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMediaStudioState({ mode: 'insert', tab: 'map' })}
+            title="Insert Google Map & Pin Locations"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              mediaStudioState?.mode === 'insert' && mediaStudioState.tab === 'map'
+                ? 'bg-teal-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <MapPin className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Map</span>
           </button>
 
           <button

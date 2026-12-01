@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  CalendarDays,
   Check,
   Copy,
   Crop,
@@ -15,6 +16,7 @@ import {
   ImagePlus,
   LineChart,
   Loader2,
+  MapPin,
   PieChart,
   Play,
   Plus,
@@ -32,7 +34,16 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { ChartData, ChartDataPoint, ChartType, GraphNode, TableData } from '../types/linkdraw';
+import type {
+  CalendarData,
+  ChartData,
+  ChartDataPoint,
+  ChartType,
+  GraphEdge,
+  GraphNode,
+  MapData,
+  TableData,
+} from '../types/linkdraw';
 import {
   CHART_PALETTE,
   captureVideoPosterAndMeta,
@@ -52,8 +63,10 @@ import { analyzeImageWithAi, type ImageAnalysisResponse } from '../lib/aiClient'
 import { extractOsintEntities } from '../lib/osint';
 import { makeSafeId } from '../lib/firestoreSync';
 import { drawNodeShape } from '../lib/canvasRenderer';
+import { CalendarEditorView } from './CalendarEditorView';
+import { GoogleMapLocationsView } from './GoogleMapLocationsView';
 
-export type MediaDataTab = 'photo' | 'video' | 'table' | 'chart';
+export type MediaDataTab = 'photo' | 'video' | 'table' | 'chart' | 'calendar' | 'map';
 
 interface MediaDataStudioModalProps {
   mode: 'insert' | 'edit';
@@ -62,6 +75,7 @@ interface MediaDataStudioModalProps {
   defaultCenter: { x: number; y: number };
   onInsertNode: (node: GraphNode) => void;
   onUpdateNode: (node: GraphNode) => void;
+  onSpawnSubNodes?: (nodes: GraphNode[], edges: GraphEdge[]) => void;
   onSendToOsint?: (text: string, sourceLabel?: string) => void;
   onClose: () => void;
   onNotify?: (msg: string) => void;
@@ -235,6 +249,7 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
   defaultCenter,
   onInsertNode,
   onUpdateNode,
+  onSpawnSubNodes,
   onSendToOsint,
   onClose,
   onNotify,
@@ -244,6 +259,8 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
       if (editingNode.shape === 'image') return 'photo';
       if (editingNode.shape === 'video') return 'video';
       if (editingNode.shape === 'table') return 'table';
+      if (editingNode.shape === 'calendar') return 'calendar';
+      if (editingNode.shape === 'map') return 'map';
       if (
         editingNode.shape === 'bar_chart' ||
         editingNode.shape === 'line_chart' ||
@@ -405,6 +422,56 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
   const [chartCsvText, setChartCsvText] = useState('');
 
   const chartPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // --- Calendar state ---
+  const [calendarTitle, setCalendarTitle] = useState<string>(
+    editingNode?.shape === 'calendar' ? editingNode.text || 'Calendar' : 'Calendar'
+  );
+  const [calendarData, setCalendarData] = useState<CalendarData>(() => {
+    if (editingNode?.calendarData) {
+      return {
+        month: editingNode.calendarData.month,
+        events: editingNode.calendarData.events.map((e) => ({ ...e })),
+      };
+    }
+    return {
+      month: new Date().toISOString().slice(0, 7),
+      events: [],
+    };
+  });
+  const [calendarWidth, setCalendarWidth] = useState<number>(
+    editingNode?.shape === 'calendar' ? Math.max(220, editingNode.w) : 320
+  );
+  const [calendarHeight, setCalendarHeight] = useState<number>(
+    editingNode?.shape === 'calendar' ? Math.max(170, editingNode.h) : 250
+  );
+
+  // --- Map & Locations state ---
+  const [mapTitle, setMapTitle] = useState<string>(
+    editingNode?.shape === 'map' ? editingNode.text || 'Map' : 'Map'
+  );
+  const [mapData, setMapData] = useState<MapData>(() => {
+    if (editingNode?.mapData) {
+      return {
+        center: { ...editingNode.mapData.center },
+        zoom: editingNode.mapData.zoom || 11,
+        mapType: editingNode.mapData.mapType || 'roadmap',
+        locations: editingNode.mapData.locations.map((l) => ({ ...l })),
+      };
+    }
+    return {
+      center: { lat: 37.7749, lng: -122.4194 },
+      zoom: 11,
+      mapType: 'roadmap',
+      locations: [],
+    };
+  });
+  const [mapWidth, setMapWidth] = useState<number>(
+    editingNode?.shape === 'map' ? Math.max(240, editingNode.w) : 340
+  );
+  const [mapHeight, setMapHeight] = useState<number>(
+    editingNode?.shape === 'map' ? Math.max(180, editingNode.h) : 240
+  );
 
   // Resolve idb:// preview URL for Photo
   useEffect(() => {
@@ -950,6 +1017,80 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
       return;
     }
 
+    if (activeTab === 'calendar') {
+      const cleanTitle = calendarTitle.trim() || 'Calendar';
+      if (mode === 'edit' && editingNode) {
+        onUpdateNode({
+          ...editingNode,
+          shape: 'calendar',
+          text: cleanTitle,
+          w: calendarWidth,
+          h: calendarHeight,
+          calendarData,
+          updatedAt: now,
+        });
+      } else {
+        onInsertNode({
+          id: makeSafeId('n'),
+          x: defaultCenter.x,
+          y: defaultCenter.y,
+          w: calendarWidth,
+          h: calendarHeight,
+          text: cleanTitle,
+          shape: 'calendar',
+          color: '#ffffff',
+          borderColor: '#2563eb',
+          borderWidth: 1.5,
+          filled: true,
+          calendarData,
+          tags: ['calendar'],
+          metadata: {},
+          layer: 'Data',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      onClose();
+      return;
+    }
+
+    if (activeTab === 'map') {
+      const cleanTitle = mapTitle.trim() || 'Map';
+      if (mode === 'edit' && editingNode) {
+        onUpdateNode({
+          ...editingNode,
+          shape: 'map',
+          text: cleanTitle,
+          w: mapWidth,
+          h: mapHeight,
+          mapData,
+          updatedAt: now,
+        });
+      } else {
+        onInsertNode({
+          id: makeSafeId('n'),
+          x: defaultCenter.x,
+          y: defaultCenter.y,
+          w: mapWidth,
+          h: mapHeight,
+          text: cleanTitle,
+          shape: 'map',
+          color: '#ffffff',
+          borderColor: '#0f766e',
+          borderWidth: 1.5,
+          filled: true,
+          mapData,
+          tags: ['map'],
+          metadata: {},
+          layer: 'Data',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      onClose();
+      return;
+    }
+
     // Chart / Graph tab
     const cleanPoints: ChartDataPoint[] = chartData.points
       .filter((p) => p.label.trim() || Number.isFinite(Number(p.value)))
@@ -1014,13 +1155,17 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
     { id: 'video', label: 'Video', icon: Film },
     { id: 'table', label: 'Table', icon: TableIcon },
     { id: 'chart', label: 'Graph / Chart', icon: BarChart3 },
+    { id: 'calendar', label: 'Calendar', icon: CalendarDays },
+    { id: 'map', label: 'Map & Locations', icon: MapPin },
   ];
 
   return (
     <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-4">
       <div
         className={`w-full ${
-          activeTab === 'photo' ? 'max-w-5xl' : 'max-w-3xl'
+          activeTab === 'photo' || activeTab === 'calendar' || activeTab === 'map'
+            ? 'max-w-5xl'
+            : 'max-w-3xl'
         } max-h-[92vh] flex flex-col bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100`}
       >
         {/* Header */}
@@ -1033,6 +1178,10 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
                 <Film className="w-4 h-4" />
               ) : activeTab === 'table' ? (
                 <TableIcon className="w-4 h-4" />
+              ) : activeTab === 'calendar' ? (
+                <CalendarDays className="w-4 h-4" />
+              ) : activeTab === 'map' ? (
+                <MapPin className="w-4 h-4" />
               ) : (
                 <BarChart3 className="w-4 h-4" />
               )}
@@ -1046,8 +1195,12 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
                     ? 'Edit Video'
                     : activeTab === 'table'
                     ? 'Edit Table Data'
+                    : activeTab === 'calendar'
+                    ? 'Calendar & Event Schedule'
+                    : activeTab === 'map'
+                    ? 'Interactive Google Map & Locations'
                     : 'Edit Graph / Chart Data'
-                  : 'Insert Media, Table or Graph'}
+                  : 'Insert Media, Calendar, Map or Data'}
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 {activeTab === 'photo'
@@ -1056,6 +1209,10 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
                   ? 'Embed YouTube, Vimeo, direct MP4 URL, or attach a local video'
                   : activeTab === 'table'
                   ? 'Edit rows, columns, headers, or paste CSV spreadsheet data'
+                  : activeTab === 'calendar'
+                  ? 'Schedule events by date, track milestones, and link agenda items on your workspace canvas'
+                  : activeTab === 'map'
+                  ? 'Search Google Places, click the map to pin locations, and organize coordinates on your canvas'
                   : 'Configure chart type, labels, series colors, and live data points'}
               </p>
             </div>
@@ -2495,6 +2652,155 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
               </div>
             </div>
           )}
+
+          {/* CALENDAR TAB */}
+          {activeTab === 'calendar' && (
+            <CalendarEditorView
+              title={calendarTitle}
+              onChangeTitle={setCalendarTitle}
+              calendarData={calendarData}
+              onChangeCalendarData={setCalendarData}
+              cardWidth={calendarWidth}
+              cardHeight={calendarHeight}
+              onChangeCardSize={(w, h) => {
+                setCalendarWidth(w);
+                setCalendarHeight(h);
+              }}
+              onSpawnEventsAsNodes={
+                onSpawnSubNodes
+                  ? (events) => {
+                      const anchorX = editingNode ? editingNode.x : defaultCenter.x;
+                      const anchorY = editingNode ? editingNode.y : defaultCenter.y;
+                      const now = Date.now();
+                      const spawnedNodes: GraphNode[] = events.map((ev, idx) => {
+                        const angle = (2 * Math.PI * idx) / Math.max(1, events.length);
+                        const radius = 210 + (idx % 2) * 35;
+                        return {
+                          id: makeSafeId('evn'),
+                          pageId: editingNode?.pageId,
+                          x: Math.round(anchorX + Math.cos(angle) * radius),
+                          y: Math.round(anchorY + Math.sin(angle) * radius),
+                          w: 176,
+                          h: 64,
+                          text: `${ev.date}${ev.time ? ` ${ev.time}` : ''}: ${ev.title}`.slice(0, 80),
+                          shape: 'rounded',
+                          color: '#eff6ff',
+                          borderColor: ev.color || '#2563eb',
+                          icon: '📅',
+                          iconPosition: 'left',
+                          tags: ['calendar-event', ...(ev.location ? ['location'] : [])],
+                          metadata: {
+                            date: ev.date,
+                            ...(ev.time ? { time: ev.time } : {}),
+                            ...(ev.location ? { location: ev.location } : {}),
+                            ...(ev.notes ? { notes: ev.notes } : {}),
+                          },
+                          layer: 'Data',
+                          createdAt: now,
+                          updatedAt: now,
+                        };
+                      });
+                      const spawnedEdges: GraphEdge[] = editingNode
+                        ? spawnedNodes.map((sn) => ({
+                            id: makeSafeId('eve'),
+                            pageId: editingNode.pageId,
+                            a: editingNode.id,
+                            b: sn.id,
+                            label: 'scheduled',
+                            color: '#2563eb',
+                            width: 1.6,
+                            arrow: 'forward',
+                            type: 'curved',
+                            lineStyle: 'solid',
+                            weight: 1,
+                            layer: 'Data',
+                            createdAt: now,
+                            updatedAt: now,
+                          }))
+                        : [];
+                      onSpawnSubNodes(spawnedNodes, spawnedEdges);
+                      onNotify?.(`Spawned ${spawnedNodes.length} calendar event node(s) onto canvas.`);
+                    }
+                  : undefined
+              }
+            />
+          )}
+
+          {/* MAP & LOCATIONS TAB */}
+          {activeTab === 'map' && (
+            <GoogleMapLocationsView
+              title={mapTitle}
+              onChangeTitle={setMapTitle}
+              mapData={mapData}
+              onChangeMapData={setMapData}
+              cardWidth={mapWidth}
+              cardHeight={mapHeight}
+              onChangeCardSize={(w, h) => {
+                setMapWidth(w);
+                setMapHeight(h);
+              }}
+              onSpawnLocationsAsNodes={
+                onSpawnSubNodes
+                  ? (locs) => {
+                      const anchorX = editingNode ? editingNode.x : defaultCenter.x;
+                      const anchorY = editingNode ? editingNode.y : defaultCenter.y;
+                      const now = Date.now();
+                      const spawnedNodes: GraphNode[] = locs.map((loc, idx) => {
+                        const angle = (2 * Math.PI * idx) / Math.max(1, locs.length);
+                        const radius = 220 + (idx % 2) * 40;
+                        return {
+                          id: makeSafeId('locn'),
+                          pageId: editingNode?.pageId,
+                          x: Math.round(anchorX + Math.cos(angle) * radius),
+                          y: Math.round(anchorY + Math.sin(angle) * radius),
+                          w: 185,
+                          h: 66,
+                          text: loc.label.slice(0, 72),
+                          shape: 'rounded',
+                          color: '#f0fdfa',
+                          borderColor: loc.color || '#0f766e',
+                          icon: '📍',
+                          iconPosition: 'left',
+                          tags: ['map-location', ...(loc.category ? [String(loc.category).toLowerCase()] : [])],
+                          metadata: {
+                            lat: String(loc.lat),
+                            lng: String(loc.lng),
+                            ...(loc.address ? { address: loc.address } : {}),
+                            ...(loc.category ? { category: String(loc.category) } : {}),
+                            ...(loc.date ? { date: loc.date } : {}),
+                            ...(loc.notes ? { notes: loc.notes } : {}),
+                          },
+                          layer: 'Data',
+                          createdAt: now,
+                          updatedAt: now,
+                        };
+                      });
+                      const spawnedEdges: GraphEdge[] = editingNode
+                        ? spawnedNodes.map((sn) => ({
+                            id: makeSafeId('loce'),
+                            pageId: editingNode.pageId,
+                            a: editingNode.id,
+                            b: sn.id,
+                            label: 'location',
+                            color: '#0f766e',
+                            width: 1.6,
+                            arrow: 'forward',
+                            type: 'curved',
+                            lineStyle: 'solid',
+                            weight: 1,
+                            layer: 'Data',
+                            createdAt: now,
+                            updatedAt: now,
+                          }))
+                        : [];
+                      onSpawnSubNodes(spawnedNodes, spawnedEdges);
+                      onNotify?.(`Spawned ${spawnedNodes.length} location node(s) onto canvas.`);
+                    }
+                  : undefined
+              }
+              onNotify={onNotify}
+            />
+          )}
         </div>
 
         {/* Footer */}
@@ -2522,6 +2828,10 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
                 ? 'Add Video to Canvas'
                 : activeTab === 'table'
                 ? 'Add Table to Canvas'
+                : activeTab === 'calendar'
+                ? 'Add Calendar to Canvas'
+                : activeTab === 'map'
+                ? 'Add Map to Canvas'
                 : 'Add Chart to Canvas'}
             </span>
           </button>

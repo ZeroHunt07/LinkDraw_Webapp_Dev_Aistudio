@@ -18,6 +18,8 @@ export type NodeShape =
   | 'text'
   | 'image'
   | 'video'
+  | 'calendar'
+  | 'map'
   | 'resistor'
   | 'capacitor'
   | 'inductor'
@@ -159,6 +161,44 @@ export interface ChartData {
   points: ChartDataPoint[];
 }
 
+export interface CalendarEventItem {
+  id: string;
+  date: string; // YYYY-MM-DD
+  time?: string;
+  title: string;
+  notes?: string;
+  color?: string;
+  completed?: boolean;
+  location?: string;
+}
+
+export interface CalendarData {
+  month: string; // YYYY-MM
+  events: CalendarEventItem[];
+}
+
+export type MapLocationCategory = 'Custom' | 'HQ' | 'Site' | 'Meeting' | 'Incident' | 'Target';
+
+export interface MapLocationPin {
+  id: string;
+  label: string;
+  lat: number;
+  lng: number;
+  address?: string;
+  placeId?: string;
+  category?: MapLocationCategory | string;
+  color?: string;
+  notes?: string;
+  date?: string;
+}
+
+export interface MapData {
+  center: { lat: number; lng: number };
+  zoom: number;
+  mapType?: 'roadmap' | 'satellite' | 'hybrid' | 'terrain';
+  locations: MapLocationPin[];
+}
+
 export interface GraphPage {
   id: string;
   title: string;
@@ -200,6 +240,8 @@ export interface GraphNode {
   mediaDuration?: string;
   mediaBlurred?: boolean;
   chartData?: ChartData | null;
+  calendarData?: CalendarData | null;
+  mapData?: MapData | null;
   highlightColor?: string | null;
   createdAt?: number;
   updatedAt?: number;

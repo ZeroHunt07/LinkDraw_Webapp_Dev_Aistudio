@@ -120,6 +120,63 @@ export function parseLinkDrawJSON(raw: string): { title?: string; graph: GraphDo
     };
   };
 
+  const normalizeCalendarData = (rawNode: Record<string, unknown>): GraphNode['calendarData'] => {
+    const cd = (rawNode.calendarData ?? rawNode.calendar_data) as Record<string, unknown> | null | undefined;
+    if (!cd || typeof cd !== 'object') return null;
+    const rawMonth = String(cd.month ?? '').trim();
+    const safeMonth = /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : new Date().toISOString().slice(0, 7);
+    const rawEvents = Array.isArray(cd.events) ? cd.events : [];
+    return {
+      month: safeMonth,
+      events: rawEvents.map((ev, idx) => {
+        const obj = (ev && typeof ev === 'object' ? ev : {}) as Record<string, unknown>;
+        return {
+          id: String(obj.id ?? `ev_${idx}`),
+          date: /^\d{4}-\d{2}-\d{2}$/.test(String(obj.date ?? '')) ? String(obj.date) : `${safeMonth}-01`,
+          ...(obj.time ? { time: String(obj.time) } : {}),
+          title: String(obj.title ?? 'Event'),
+          ...(obj.notes ? { notes: String(obj.notes) } : {}),
+          ...(obj.color ? { color: String(obj.color) } : {}),
+          ...(obj.completed ? { completed: true } : {}),
+          ...(obj.location ? { location: String(obj.location) } : {}),
+        };
+      }),
+    };
+  };
+
+  const normalizeMapData = (rawNode: Record<string, unknown>): GraphNode['mapData'] => {
+    const md = (rawNode.mapData ?? rawNode.map_data) as Record<string, unknown> | null | undefined;
+    if (!md || typeof md !== 'object') return null;
+    const rawCenter = (md.center && typeof md.center === 'object' ? md.center : {}) as Record<string, unknown>;
+    const lat = Number.isFinite(Number(rawCenter.lat)) ? Number(rawCenter.lat) : 37.7749;
+    const lng = Number.isFinite(Number(rawCenter.lng)) ? Number(rawCenter.lng) : -122.4194;
+    const zoom = Number.isFinite(Number(md.zoom)) ? Number(md.zoom) : 11;
+    const rawType = String(md.mapType ?? md.map_type ?? 'roadmap');
+    const mapType =
+      rawType === 'satellite' || rawType === 'hybrid' || rawType === 'terrain' ? rawType : 'roadmap';
+    const rawLocs = Array.isArray(md.locations) ? md.locations : [];
+    return {
+      center: { lat, lng },
+      zoom,
+      mapType,
+      locations: rawLocs.map((loc, idx) => {
+        const obj = (loc && typeof loc === 'object' ? loc : {}) as Record<string, unknown>;
+        return {
+          id: String(obj.id ?? `loc_${idx}`),
+          label: String(obj.label ?? `Location ${idx + 1}`),
+          lat: Number.isFinite(Number(obj.lat)) ? Number(obj.lat) : lat,
+          lng: Number.isFinite(Number(obj.lng)) ? Number(obj.lng) : lng,
+          ...(obj.address ? { address: String(obj.address) } : {}),
+          ...(obj.placeId || obj.place_id ? { placeId: String(obj.placeId ?? obj.place_id) } : {}),
+          ...(obj.category ? { category: String(obj.category) } : {}),
+          ...(obj.color ? { color: String(obj.color) } : {}),
+          ...(obj.notes ? { notes: String(obj.notes) } : {}),
+          ...(obj.date ? { date: String(obj.date) } : {}),
+        };
+      }),
+    };
+  };
+
   const nodes: GraphNode[] = rawNodes.map((n: Record<string, unknown>, idx) => ({
     id: sanitizeId(n.id, `n_${idx}`),
     pageId: n.pageId || n.page_id ? sanitizeId(n.pageId ?? n.page_id, 'page_1') : undefined,
@@ -158,6 +215,8 @@ export function parseLinkDrawJSON(raw: string): { title?: string; graph: GraphDo
     ...(n.mediaFit === 'contain' || n.mediaFit === 'cover' ? { mediaFit: n.mediaFit } : {}),
     ...(n.mediaDuration ? { mediaDuration: String(n.mediaDuration) } : {}),
     chartData: normalizeChartData(n),
+    calendarData: normalizeCalendarData(n),
+    mapData: normalizeMapData(n),
     createdAt: toTimestampMs(n.createdAt ?? n.createdAtMs ?? n.created_at),
     updatedAt: toTimestampMs(n.updatedAt ?? n.updatedAtMs ?? n.updated_at),
   }));

@@ -109,6 +109,8 @@ export function drawNodeShape(
       return;
     case 'image':
     case 'video':
+    case 'calendar':
+    case 'map':
       drawRoundedRect(ctx, x - hw, y - hh, w, h, 12);
       if (isFilled) ctx.fill();
       ctx.stroke();
@@ -3406,6 +3408,382 @@ export function drawMediaNodeContent(
   ctx.restore();
 }
 
+export function drawCalendarNodeContent(
+  ctx: CanvasRenderingContext2D,
+  node: GraphNode,
+  theme: ThemeMode
+) {
+  if (node.shape !== 'calendar') return;
+  const x0 = node.x - node.w / 2;
+  const y0 = node.y - node.h / 2;
+  const w = node.w;
+  const h = node.h;
+  const cal = node.calendarData;
+  const monthStr =
+    cal?.month && /^\d{4}-\d{2}$/.test(cal.month)
+      ? cal.month
+      : new Date().toISOString().slice(0, 7);
+  const [yrStr, moStr] = monthStr.split('-');
+  const year = Number(yrStr) || new Date().getFullYear();
+  const monthIdx = (Number(moStr) || 1) - 1;
+  const monthNames = [
+    'January',
+    'February',
+    'March',
+    'April',
+    'May',
+    'June',
+    'July',
+    'August',
+    'September',
+    'October',
+    'November',
+    'December',
+  ];
+  const monthLabel = `${monthNames[monthIdx] ?? 'Month'} ${year}`;
+  const events = cal?.events ?? [];
+  const isDark = theme === 'dark' || theme === 'high_contrast';
+
+  ctx.save();
+  drawRoundedRect(ctx, x0 + 1, y0 + 1, w - 2, h - 2, 11);
+  ctx.clip();
+
+  // Header strip
+  const headerH = Math.min(34, Math.max(24, h * 0.16));
+  ctx.fillStyle = '#2563eb';
+  ctx.fillRect(x0, y0, w, headerH);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 11px "Plus Jakarta Sans", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  const titleText = (node.text || '').trim();
+  const headerTitle = titleText && titleText.toLowerCase() !== 'calendar' ? `${titleText} · ${monthLabel}` : monthLabel;
+  ctx.fillText(headerTitle, x0 + 10, y0 + headerH / 2, Math.max(40, w - 72));
+
+  // Event count pill
+  const evBadge = `${events.length} ev`;
+  ctx.font = '600 9.5px "JetBrains Mono", monospace';
+  const bw = ctx.measureText(evBadge).width + 10;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
+  drawRoundedRect(ctx, x0 + w - bw - 8, y0 + headerH / 2 - 8, bw, 16, 6);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.fillText(evBadge, x0 + w - 8 - bw / 2, y0 + headerH / 2 + 0.5);
+
+  // Events grouped by YYYY-MM-DD
+  const eventMap = new Map<string, typeof events>();
+  for (const ev of events) {
+    const list = eventMap.get(ev.date) ?? [];
+    list.push(ev);
+    eventMap.set(ev.date, list);
+  }
+
+  // Upcoming / month events footer height
+  const monthEvents = events
+    .filter((ev) => ev.date.startsWith(monthStr))
+    .sort((a, b) => a.date.localeCompare(b.date) || (a.time ?? '').localeCompare(b.time ?? ''));
+  const footerEvents = monthEvents.length > 0 ? monthEvents : events;
+  const showAgenda = h >= 195 && footerEvents.length > 0;
+  const agendaRows = showAgenda ? Math.min(2, footerEvents.length) : 0;
+  const agendaH = agendaRows > 0 ? 10 + agendaRows * 15 : 0;
+
+  const padX = 8;
+  const gridTop = y0 + headerH + 6;
+  const weekdayH = 14;
+  const gridBodyTop = gridTop + weekdayH + 2;
+  const gridW = Math.max(80, w - padX * 2);
+  const gridH = Math.max(60, h - headerH - 14 - weekdayH - agendaH);
+  const colW = gridW / 7;
+
+  // Weekday headers
+  const dows = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+  ctx.font = '700 9px "Plus Jakarta Sans", sans-serif';
+  ctx.fillStyle = isDark ? '#94a3b8' : '#64748b';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let c = 0; c < 7; c++) {
+    ctx.fillText(dows[c], x0 + padX + c * colW + colW / 2, gridTop + weekdayH / 2);
+  }
+
+  // Days grid
+  const firstDow = new Date(year, monthIdx, 1).getDay();
+  const daysInMonth = new Date(year, monthIdx + 1, 0).getDate();
+  const totalCells = firstDow + daysInMonth;
+  const rowsCount = Math.max(5, Math.ceil(totalCells / 7));
+  const rowH = gridH / rowsCount;
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  for (let day = 1; day <= daysInMonth; day++) {
+    const slot = firstDow + day - 1;
+    const r = Math.floor(slot / 7);
+    const c = slot % 7;
+    const cx = x0 + padX + c * colW;
+    const cy = gridBodyTop + r * rowH;
+    const iso = `${monthStr}-${String(day).padStart(2, '0')}`;
+    const dayEvents = eventMap.get(iso);
+    const isToday = iso === todayIso;
+
+    if (isToday) {
+      ctx.fillStyle = isDark ? 'rgba(37, 99, 235, 0.35)' : '#dbeafe';
+      drawRoundedRect(ctx, cx + 1.5, cy + 1, colW - 3, rowH - 2, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#2563eb';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    } else if (dayEvents && dayEvents.length > 0) {
+      ctx.fillStyle = isDark ? 'rgba(148, 163, 184, 0.14)' : 'rgba(241, 245, 249, 0.9)';
+      drawRoundedRect(ctx, cx + 1.5, cy + 1, colW - 3, rowH - 2, 4);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = isToday
+      ? isDark
+        ? '#93c5fd'
+        : '#1d4ed8'
+      : isDark
+      ? '#e2e8f0'
+      : '#1e293b';
+    ctx.font = `${isToday || (dayEvents && dayEvents.length > 0) ? '700' : '500'} ${Math.min(10, Math.max(8, rowH * 0.48))}px "Plus Jakarta Sans", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const textY = dayEvents && dayEvents.length > 0 && rowH >= 16 ? cy + rowH * 0.4 : cy + rowH * 0.52;
+    ctx.fillText(String(day), cx + colW / 2, textY);
+
+    if (dayEvents && dayEvents.length > 0) {
+      const dots = Math.min(3, dayEvents.length);
+      const spacing = 5;
+      const startDotX = cx + colW / 2 - ((dots - 1) * spacing) / 2;
+      const dotY = cy + rowH - 3.5;
+      for (let d = 0; d < dots; d++) {
+        ctx.beginPath();
+        ctx.arc(startDotX + d * spacing, dotY, 1.9, 0, Math.PI * 2);
+        ctx.fillStyle = dayEvents[d].color || '#2563eb';
+        ctx.fill();
+      }
+    }
+  }
+
+  // Agenda strip at bottom
+  if (agendaRows > 0) {
+    const agendaY = y0 + h - agendaH;
+    ctx.fillStyle = isDark ? 'rgba(15, 23, 42, 0.72)' : 'rgba(248, 250, 252, 0.95)';
+    ctx.fillRect(x0, agendaY, w, agendaH);
+    ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.25)' : 'rgba(203, 213, 225, 0.8)';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(x0, agendaY);
+    ctx.lineTo(x0 + w, agendaY);
+    ctx.stroke();
+
+    for (let i = 0; i < agendaRows; i++) {
+      const ev = footerEvents[i];
+      const ey = agendaY + 6 + i * 15;
+      ctx.beginPath();
+      ctx.arc(x0 + 12, ey + 5, 3, 0, Math.PI * 2);
+      ctx.fillStyle = ev.color || '#2563eb';
+      ctx.fill();
+
+      ctx.fillStyle = isDark ? '#e2e8f0' : '#0f172a';
+      ctx.font = '600 9.5px "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const dateShort = ev.date.slice(5);
+      const line = `${dateShort}${ev.time ? ` ${ev.time}` : ''} · ${ev.title}`;
+      ctx.fillText(line, x0 + 20, ey + 5.5, w - 28);
+    }
+  }
+
+  ctx.restore();
+}
+
+export function drawMapNodeContent(
+  ctx: CanvasRenderingContext2D,
+  node: GraphNode,
+  theme: ThemeMode
+) {
+  if (node.shape !== 'map') return;
+  const x0 = node.x - node.w / 2;
+  const y0 = node.y - node.h / 2;
+  const w = node.w;
+  const h = node.h;
+  const md = node.mapData;
+  const locs = md?.locations ?? [];
+  const center = md?.center ?? { lat: 37.7749, lng: -122.4194 };
+  const isDark = theme === 'dark' || theme === 'high_contrast';
+
+  ctx.save();
+  drawRoundedRect(ctx, x0 + 1, y0 + 1, w - 2, h - 2, 11);
+  ctx.clip();
+
+  // Top Header
+  const headerH = Math.min(32, Math.max(24, h * 0.16));
+  ctx.fillStyle = '#0f766e';
+  ctx.fillRect(x0, y0, w, headerH);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 11px "Plus Jakarta Sans", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText((node.text || 'Map').trim(), x0 + 10, y0 + headerH / 2, Math.max(40, w - 82));
+
+  const pinBadge = `${locs.length} ${locs.length === 1 ? 'pin' : 'pins'}`;
+  ctx.font = '600 9.5px "JetBrains Mono", monospace';
+  const pbw = ctx.measureText(pinBadge).width + 10;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+  drawRoundedRect(ctx, x0 + w - pbw - 8, y0 + headerH / 2 - 8, pbw, 16, 6);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.fillText(pinBadge, x0 + w - 8 - pbw / 2, y0 + headerH / 2 + 0.5);
+
+  // Cartographic stylized canvas area
+  const footerH = 26;
+  const mapTop = y0 + headerH;
+  const mapH = Math.max(40, h - headerH - footerH);
+
+  ctx.fillStyle = isDark ? '#0f172a' : '#ecfdf5';
+  ctx.fillRect(x0, mapTop, w, mapH);
+
+  // Subtle terrain & road grid lines
+  ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.12)' : 'rgba(13, 148, 136, 0.16)';
+  ctx.lineWidth = 1;
+  const step = 22;
+  for (let gx = x0 + step; gx < x0 + w; gx += step) {
+    ctx.beginPath();
+    ctx.moveTo(gx, mapTop);
+    ctx.lineTo(gx, mapTop + mapH);
+    ctx.stroke();
+  }
+  for (let gy = mapTop + step; gy < mapTop + mapH; gy += step) {
+    ctx.beginPath();
+    ctx.moveTo(x0, gy);
+    ctx.lineTo(x0 + w, gy);
+    ctx.stroke();
+  }
+
+  // Stylized arterial road / river curves
+  ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.22)' : 'rgba(20, 184, 166, 0.26)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x0, mapTop + mapH * 0.72);
+  ctx.quadraticCurveTo(x0 + w * 0.45, mapTop + mapH * 0.35, x0 + w, mapTop + mapH * 0.58);
+  ctx.stroke();
+
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x0 + w * 0.22, mapTop);
+  ctx.quadraticCurveTo(x0 + w * 0.5, mapTop + mapH * 0.6, x0 + w * 0.78, mapTop + mapH);
+  ctx.stroke();
+
+  // Compute projection for locations within card viewport
+  const padMapX = 24;
+  const padMapY = 20;
+  const plotW = Math.max(20, w - padMapX * 2);
+  const plotH = Math.max(20, mapH - padMapY * 2);
+
+  if (locs.length === 0) {
+    // Center reticle pin
+    const px = node.x;
+    const py = mapTop + mapH / 2 - 4;
+    ctx.beginPath();
+    ctx.arc(px, py, 16, 0, Math.PI * 2);
+    ctx.fillStyle = isDark ? 'rgba(20, 184, 166, 0.18)' : 'rgba(15, 118, 110, 0.12)';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(px, py, 5, 0, Math.PI * 2);
+    ctx.fillStyle = '#0f766e';
+    ctx.fill();
+    ctx.fillStyle = isDark ? '#94a3b8' : '#0f766e';
+    ctx.font = '600 9.5px "Plus Jakarta Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText('Open Live Map to Pin Locations', px, py + 12, w - 20);
+  } else {
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLng = Infinity;
+    let maxLng = -Infinity;
+    for (const loc of locs) {
+      minLat = Math.min(minLat, loc.lat);
+      maxLat = Math.max(maxLat, loc.lat);
+      minLng = Math.min(minLng, loc.lng);
+      maxLng = Math.max(maxLng, loc.lng);
+    }
+    const latSpan = Math.max(0.01, maxLat - minLat);
+    const lngSpan = Math.max(0.01, maxLng - minLng);
+
+    locs.slice(0, 16).forEach((loc, idx) => {
+      const nx = locs.length === 1 ? 0.5 : (loc.lng - minLng) / lngSpan;
+      const ny = locs.length === 1 ? 0.5 : 1 - (loc.lat - minLat) / latSpan;
+      const px = x0 + padMapX + nx * plotW;
+      const py = mapTop + padMapY + ny * plotH;
+      const pinColor = loc.color || '#ef4444';
+
+      // Pin halo
+      ctx.beginPath();
+      ctx.arc(px, py, 9, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.18)';
+      ctx.fill();
+
+      // Teardrop / circular numbered marker
+      ctx.beginPath();
+      ctx.arc(px, py, 7, 0, Math.PI * 2);
+      ctx.fillStyle = pinColor;
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 8px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(idx + 1), px, py + 0.5);
+
+      if (locs.length <= 5 && loc.label) {
+        ctx.font = '600 8.5px "Plus Jakarta Sans", sans-serif';
+        const lw = Math.min(92, ctx.measureText(loc.label).width + 8);
+        const ly = py + 10;
+        if (ly + 13 < mapTop + mapH) {
+          ctx.fillStyle = isDark ? 'rgba(15, 23, 42, 0.88)' : 'rgba(255, 255, 255, 0.92)';
+          drawRoundedRect(ctx, px - lw / 2, ly, lw, 13, 4);
+          ctx.fill();
+          ctx.fillStyle = isDark ? '#f1f5f9' : '#0f172a';
+          ctx.fillText(loc.label, px, ly + 6.5, lw - 6);
+        }
+      }
+    });
+  }
+
+  // Footer Bar with coordinates or location summary
+  const footerY = y0 + h - footerH;
+  ctx.fillStyle = isDark ? 'rgba(15, 23, 42, 0.94)' : 'rgba(255, 255, 255, 0.96)';
+  ctx.fillRect(x0, footerY, w, footerH);
+  ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.28)' : 'rgba(203, 213, 225, 0.9)';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(x0, footerY);
+  ctx.lineTo(x0 + w, footerY);
+  ctx.stroke();
+
+  ctx.fillStyle = isDark ? '#cbd5e1' : '#334155';
+  ctx.font = '500 9.5px "JetBrains Mono", monospace';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  const footerText =
+    locs.length > 0
+      ? locs
+          .slice(0, 2)
+          .map((l) => l.label)
+          .join(' · ') + (locs.length > 2 ? ` +${locs.length - 2}` : '')
+      : `${center.lat.toFixed(3)}, ${center.lng.toFixed(3)}`;
+  ctx.fillText(footerText, x0 + 10, footerY + footerH / 2, w - 20);
+
+  ctx.restore();
+}
+
 /**
  * Renders a static, print-ready full-graph snapshot (edges, nodes, stickies,
  * highlighter strokes, pen strokes) onto an arbitrary canvas context for PDF reports.
@@ -3510,6 +3888,10 @@ export function renderGraphSnapshotToContext(
       drawMediaNodeContent(ctx, node, theme, undefined, { blurAllImages, isExport: true });
     } else if (node.shape === 'table' && node.tableData) {
       drawTableContent(ctx, node, theme);
+    } else if (node.shape === 'calendar') {
+      drawCalendarNodeContent(ctx, node, theme);
+    } else if (node.shape === 'map') {
+      drawMapNodeContent(ctx, node, theme);
     } else if (!isDynamicChart) {
       drawNodeLabelAndIcon(ctx, node, theme);
     }

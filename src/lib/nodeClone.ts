@@ -39,6 +39,20 @@ export function cloneGraphNodeWithFeatures(
           points: source.chartData.points.map((pt) => ({ ...pt })),
         }
       : source.chartData,
+    calendarData: source.calendarData
+      ? {
+          month: source.calendarData.month,
+          events: source.calendarData.events.map((ev) => ({ ...ev })),
+        }
+      : source.calendarData,
+    mapData: source.mapData
+      ? {
+          center: { ...source.mapData.center },
+          zoom: source.mapData.zoom,
+          ...(source.mapData.mapType ? { mapType: source.mapData.mapType } : {}),
+          locations: source.mapData.locations.map((loc) => ({ ...loc })),
+        }
+      : source.mapData,
     locked: opts.keepLocked ? source.locked : false,
     createdAt: now,
     updatedAt: now,

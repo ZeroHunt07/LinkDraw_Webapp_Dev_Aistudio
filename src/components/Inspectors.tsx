@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { BarChart3, Copy, EyeOff, FileText, Film, ImagePlus, Plus, Table, Trash2, X } from 'lucide-react';
+import { BarChart3, CalendarDays, Copy, EyeOff, FileText, Film, ImagePlus, MapPin, Plus, Table, Trash2, X } from 'lucide-react';
 import type {
   ArrowType,
   CanvasLayerName,
@@ -532,6 +532,10 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
                     ? 'photo'
                     : draft.shape === 'video'
                     ? 'video'
+                    : draft.shape === 'calendar'
+                    ? 'calendar'
+                    : draft.shape === 'map'
+                    ? 'map'
                     : 'chart'
                 )
               }
@@ -541,6 +545,10 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
                 <ImagePlus className="w-4 h-4" />
               ) : draft.shape === 'video' ? (
                 <Film className="w-4 h-4" />
+              ) : draft.shape === 'calendar' ? (
+                <CalendarDays className="w-4 h-4" />
+              ) : draft.shape === 'map' ? (
+                <MapPin className="w-4 h-4" />
               ) : (
                 <BarChart3 className="w-4 h-4" />
               )}
@@ -548,6 +556,10 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
                 ? 'Edit Photo Source'
                 : draft.shape === 'video'
                 ? 'Edit Video Source'
+                : draft.shape === 'calendar'
+                ? 'Edit Calendar & Events'
+                : draft.shape === 'map'
+                ? 'Open Map & Locations'
                 : 'Edit Chart / Graph Data'}
             </button>
 

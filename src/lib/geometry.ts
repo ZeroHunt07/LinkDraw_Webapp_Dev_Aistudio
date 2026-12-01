@@ -100,6 +100,9 @@ export function getShapeSafeTextBox(node: GraphNode): { maxW: number; maxH: numb
     case 'image':
     case 'video':
       return { maxW: padW, maxH: 22, offsetY: node.h * 0.5 - 14 };
+    case 'calendar':
+    case 'map':
+      return { maxW: padW, maxH: 22, offsetY: -node.h * 0.5 + 14 };
     case 'opamp':
       return { maxW: Math.max(24, node.w * 0.44), maxH: Math.max(18, node.h * 0.45), offsetY: 0 };
     case 'resistor':
@@ -775,6 +778,8 @@ export const ALL_NODE_SHAPES: { value: NodeShape; label: string }[] = [
   { value: 'text', label: 'Plain Text' },
   { value: 'image', label: 'Photo / Image' },
   { value: 'video', label: 'Video Player' },
+  { value: 'calendar', label: 'Calendar & Schedule' },
+  { value: 'map', label: 'Map & Locations' },
   { value: 'resistor', label: 'Resistor (Schematic)' },
   { value: 'capacitor', label: 'Capacitor (Schematic)' },
   { value: 'inductor', label: 'Inductor / Coil' },

@@ -183,6 +183,56 @@ export function encodeNodePayload(node: GraphNode): Record<string, unknown> {
       })),
     };
   }
+  if (node.calendarData && typeof node.calendarData === 'object') {
+    const rawMonth = String(node.calendarData.month ?? '').trim();
+    const safeMonth = /^\d{4}-\d{2}$/.test(rawMonth)
+      ? rawMonth
+      : new Date().toISOString().slice(0, 7);
+    payload.calendarData = {
+      month: safeMonth,
+      events: (Array.isArray(node.calendarData.events) ? node.calendarData.events : [])
+        .slice(0, 120)
+        .map((ev) => ({
+          id: sanitizeElementId(String(ev.id ?? ''), 'ev'),
+          date: /^\d{4}-\d{2}-\d{2}$/.test(String(ev.date ?? ''))
+            ? String(ev.date)
+            : `${safeMonth}-01`,
+          ...(ev.time ? { time: String(ev.time).slice(0, 32) } : {}),
+          title: String(ev.title ?? 'Event').slice(0, 160),
+          ...(ev.notes ? { notes: String(ev.notes).slice(0, 400) } : {}),
+          ...(ev.color ? { color: String(ev.color).slice(0, 24) } : {}),
+          ...(ev.completed ? { completed: true } : {}),
+          ...(ev.location ? { location: String(ev.location).slice(0, 160) } : {}),
+        })),
+    };
+  }
+  if (node.mapData && typeof node.mapData === 'object') {
+    const cLat = Math.max(-85, Math.min(85, finiteNum(node.mapData.center?.lat, 37.7749)));
+    const cLng = Math.max(-180, Math.min(180, finiteNum(node.mapData.center?.lng, -122.4194)));
+    const z = Math.max(1, Math.min(21, finiteNum(node.mapData.zoom, 11)));
+    const mType = node.mapData.mapType;
+    payload.mapData = {
+      center: { lat: Math.round(cLat * 1e6) / 1e6, lng: Math.round(cLng * 1e6) / 1e6 },
+      zoom: Math.round(z * 10) / 10,
+      ...(mType === 'satellite' || mType === 'hybrid' || mType === 'terrain' || mType === 'roadmap'
+        ? { mapType: mType }
+        : {}),
+      locations: (Array.isArray(node.mapData.locations) ? node.mapData.locations : [])
+        .slice(0, 80)
+        .map((loc) => ({
+          id: sanitizeElementId(String(loc.id ?? ''), 'loc'),
+          label: String(loc.label ?? 'Location').slice(0, 140),
+          lat: Math.round(Math.max(-85, Math.min(85, finiteNum(loc.lat, cLat))) * 1e6) / 1e6,
+          lng: Math.round(Math.max(-180, Math.min(180, finiteNum(loc.lng, cLng))) * 1e6) / 1e6,
+          ...(loc.address ? { address: String(loc.address).slice(0, 240) } : {}),
+          ...(loc.placeId ? { placeId: String(loc.placeId).slice(0, 140) } : {}),
+          ...(loc.category ? { category: String(loc.category).slice(0, 48) } : {}),
+          ...(loc.color ? { color: String(loc.color).slice(0, 24) } : {}),
+          ...(loc.notes ? { notes: String(loc.notes).slice(0, 400) } : {}),
+          ...(loc.date ? { date: String(loc.date).slice(0, 20) } : {}),
+        })),
+    };
+  }
   return payload;
 }
 
@@ -250,6 +300,71 @@ export function decodeNodePayload(id: string, p: Record<string, unknown>): Graph
 
   const rawMediaFit = p.mediaFit ?? p.media_fit;
 
+  const rawCalObj = (p.calendarData ?? p.calendar_data) as Record<string, unknown> | null | undefined;
+  let calendarData: GraphNode['calendarData'] = null;
+  if (rawCalObj && typeof rawCalObj === 'object') {
+    const rawMonth = String(rawCalObj.month ?? '').trim();
+    const safeMonth = /^\d{4}-\d{2}$/.test(rawMonth)
+      ? rawMonth
+      : new Date().toISOString().slice(0, 7);
+    const rawEvents = Array.isArray(rawCalObj.events) ? rawCalObj.events : [];
+    calendarData = {
+      month: safeMonth,
+      events: rawEvents.map((ev, idx) => {
+        const obj = (ev && typeof ev === 'object' ? ev : {}) as Record<string, unknown>;
+        return {
+          id: String(obj.id ?? `ev_${idx}`),
+          date: /^\d{4}-\d{2}-\d{2}$/.test(String(obj.date ?? ''))
+            ? String(obj.date)
+            : `${safeMonth}-01`,
+          ...(obj.time ? { time: String(obj.time) } : {}),
+          title: String(obj.title ?? 'Event'),
+          ...(obj.notes ? { notes: String(obj.notes) } : {}),
+          ...(obj.color ? { color: String(obj.color) } : {}),
+          ...(obj.completed ? { completed: true } : {}),
+          ...(obj.location ? { location: String(obj.location) } : {}),
+        };
+      }),
+    };
+  }
+
+  const rawMapObj = (p.mapData ?? p.map_data) as Record<string, unknown> | null | undefined;
+  let mapData: GraphNode['mapData'] = null;
+  if (rawMapObj && typeof rawMapObj === 'object') {
+    const rawCenter = (rawMapObj.center && typeof rawMapObj.center === 'object'
+      ? rawMapObj.center
+      : {}) as Record<string, unknown>;
+    const lat = finiteNum(rawCenter.lat, 37.7749);
+    const lng = finiteNum(rawCenter.lng, -122.4194);
+    const zoom = finiteNum(rawMapObj.zoom, 11);
+    const rawType = String(rawMapObj.mapType ?? rawMapObj.map_type ?? 'roadmap');
+    const mapType =
+      rawType === 'satellite' || rawType === 'hybrid' || rawType === 'terrain'
+        ? rawType
+        : 'roadmap';
+    const rawLocs = Array.isArray(rawMapObj.locations) ? rawMapObj.locations : [];
+    mapData = {
+      center: { lat, lng },
+      zoom,
+      mapType,
+      locations: rawLocs.map((loc, idx) => {
+        const obj = (loc && typeof loc === 'object' ? loc : {}) as Record<string, unknown>;
+        return {
+          id: String(obj.id ?? `loc_${idx}`),
+          label: String(obj.label ?? `Location ${idx + 1}`),
+          lat: finiteNum(obj.lat, lat),
+          lng: finiteNum(obj.lng, lng),
+          ...(obj.address ? { address: String(obj.address) } : {}),
+          ...(obj.placeId || obj.place_id ? { placeId: String(obj.placeId ?? obj.place_id) } : {}),
+          ...(obj.category ? { category: String(obj.category) } : {}),
+          ...(obj.color ? { color: String(obj.color) } : {}),
+          ...(obj.notes ? { notes: String(obj.notes) } : {}),
+          ...(obj.date ? { date: String(obj.date) } : {}),
+        };
+      }),
+    };
+  }
+
   return {
     id: String(p.id ?? id),
     ...(rawPageId ? { pageId: String(rawPageId) } : {}),
@@ -293,6 +408,8 @@ export function decodeNodePayload(id: string, p: Record<string, unknown>): Graph
       : {}),
     ...(p.mediaBlurred === true || p.media_blurred === true ? { mediaBlurred: true } : {}),
     chartData,
+    calendarData,
+    mapData,
     createdAt: toMillis(p.createdAtMs ?? p.createdAt ?? p.created_at),
     updatedAt: toMillis(p.updatedAtMs ?? p.updatedAt ?? p.updated_at),
   };
