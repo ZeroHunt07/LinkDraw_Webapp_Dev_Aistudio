@@ -179,7 +179,9 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
   const [providersLoading, setProvidersLoading] = useState(false);
   const [providersError, setProvidersError] = useState<string | null>(null);
   const [selectedProviderIds, setSelectedProviderIds] = useState<string[]>([]);
-  const [providersInitialized, setProvidersInitialized] = useState(false);
+  const providersInFlightRef = useRef(false);
+  const providersAutoFetchedUserRef = useRef<string | null>(null);
+  const knownProviderIdsRef = useRef<Set<string>>(new Set());
   const [lookupValue, setLookupValue] = useState('');
   const [lookupType, setLookupType] = useState<'auto' | OsintIndicatorType>('auto');
   const [lookupLoading, setLookupLoading] = useState(false);
@@ -190,6 +192,7 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
     'all' | 'free' | 'keyed' | 'active'
   >('all');
   const [aiOsintPrompt, setAiOsintPrompt] = useState('');
+  const [aiOsintUseWebSearch, setAiOsintUseWebSearch] = useState(true);
   const [aiOsintLoading, setAiOsintLoading] = useState(false);
   const [aiOsintError, setAiOsintError] = useState<string | null>(null);
   const [aiOsintResult, setAiOsintResult] = useState<OsintAssistResponse | null>(null);
@@ -703,34 +706,68 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
   };
 
   // OSINT Handlers
-  const loadOsintProviders = useCallback(async (forceRefresh = false) => {
-    setProvidersLoading(true);
-    setProvidersError(null);
-    try {
-      const list = await fetchOsintProviders();
-      setOsintProviders(list);
-      if (!providersInitialized || forceRefresh) {
+  const loadOsintProviders = useCallback(
+    async (forceRefresh = false) => {
+      if (providersInFlightRef.current) return;
+      providersInFlightRef.current = true;
+      setProvidersLoading(true);
+      setProvidersError(null);
+      try {
+        const list = await fetchOsintProviders();
+        if (!mountedRef.current) return;
+        setOsintProviders(list);
+
         const activeIds = list.filter((p) => p.configured).map((p) => p.id);
-        setSelectedProviderIds(activeIds);
-        setProvidersInitialized(true);
+        const isFirstLoad = knownProviderIdsRef.current.size === 0;
+        const newlyDiscoveredActive = activeIds.filter(
+          (id) => !knownProviderIdsRef.current.has(id)
+        );
+        knownProviderIdsRef.current = new Set(list.map((p) => p.id));
+
+        setSelectedProviderIds((prev) => {
+          if (isFirstLoad || prev.length === 0) {
+            return activeIds;
+          }
+          if (newlyDiscoveredActive.length === 0) {
+            return prev;
+          }
+          const merged = new Set([...prev, ...newlyDiscoveredActive]);
+          return list.map((p) => p.id).filter((id) => merged.has(id));
+        });
+
+        if (forceRefresh) {
+          onNotify(
+            `Refreshed ${list.length} OSINT service(s): ${activeIds.length} active.`
+          );
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const msg =
+          err instanceof Error ? err.message : 'Unable to load OSINT intelligence services.';
+        setProvidersError(msg);
+        if (forceRefresh) {
+          onNotify(msg);
+        }
+      } finally {
+        providersInFlightRef.current = false;
+        if (mountedRef.current) {
+          setProvidersLoading(false);
+        }
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to load OSINT intelligence services.';
-      setProvidersError(msg);
-    } finally {
-      setProvidersLoading(false);
-    }
-  }, [providersInitialized]);
+    },
+    [onNotify]
+  );
 
   useEffect(() => {
     if (
       (activeSubTab === 'osint' || activeSubTab === 'settings') &&
-      !providersInitialized &&
-      !providersLoading
+      userId &&
+      providersAutoFetchedUserRef.current !== userId
     ) {
-      void loadOsintProviders();
+      providersAutoFetchedUserRef.current = userId;
+      void loadOsintProviders(false);
     }
-  }, [activeSubTab, providersInitialized, providersLoading, loadOsintProviders]);
+  }, [activeSubTab, userId, loadOsintProviders]);
 
   const toggleProviderSelection = (providerId: string) => {
     setSelectedProviderIds((prev) =>
@@ -786,24 +823,8 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
     };
   };
 
-  const executeMultiLookup = async (
-    indicatorType: OsintIndicatorType,
-    rawValue: string,
-    parentEntity?: OsintEntity
-  ) => {
-    setLookupError(null);
-    setLookupLoading(true);
-    if (parentEntity) setInvestigatingEntityId(parentEntity.id);
-    try {
-      const providerFilter =
-        selectedProviderIds.length > 0 ? selectedProviderIds : undefined;
-      const response = await runMultiServiceOsintLookup(
-        indicatorType,
-        rawValue,
-        providerFilter
-      );
-      setActiveLookupResult(response);
-
+  const mergeLookupResponseIntoEntities = useCallback(
+    (response: OsintLookupResponse, parentEntity?: OsintEntity): number => {
       const summaryMeta: Record<string, string> = {
         risk_level: response.aggregateRisk,
         checked_at: response.checkedAt,
@@ -884,10 +905,32 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
         }
         return next;
       });
+      return addedCount;
+    },
+    []
+  );
 
+  const executeMultiLookup = async (
+    indicatorType: OsintIndicatorType,
+    rawValue: string,
+    parentEntity?: OsintEntity
+  ) => {
+    setLookupError(null);
+    setLookupLoading(true);
+    if (parentEntity) setInvestigatingEntityId(parentEntity.id);
+    try {
+      const providerFilter =
+        selectedProviderIds.length > 0 ? selectedProviderIds : undefined;
+      const response = await runMultiServiceOsintLookup(
+        indicatorType,
+        rawValue,
+        providerFilter
+      );
+      setActiveLookupResult(response);
+      const addedCount = mergeLookupResponseIntoEntities(response, parentEntity);
       const okProviders = response.results.filter((r) => r.status === 'ok').length;
       onNotify(
-        `Investigated ${canonicalValue}: ${okProviders} service(s) responded, +${addedCount} discovered indicator(s).`
+        `Investigated ${response.indicator.value}: ${okProviders} service(s) responded, +${addedCount} discovered indicator(s).`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'OSINT lookup failed.';
@@ -968,41 +1011,70 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
       !question &&
       !osintInput.trim() &&
       !activeLookupResult &&
-      !lookupValue.trim()
+      !lookupValue.trim() &&
+      graph.nodes.length === 0
     ) {
       setAiOsintError(
-        'Run a multi-service lookup, paste text/indicators below, or type an investigation question first.'
+        'Enter an IP, domain, URL, hash, or investigation question above, paste logs below, or add nodes to the canvas first.'
       );
       return;
     }
     setAiOsintError(null);
     setAiOsintLoading(true);
     try {
-      const detectedFromInput =
-        !activeLookupResult && lookupValue.trim()
-          ? (() => {
-              const t =
-                lookupType === 'auto'
-                  ? detectOsintIndicatorType(lookupValue.trim())
-                  : lookupType;
-              return t ? { type: t, value: lookupValue.trim() } : null;
-            })()
-          : null;
+      const questionEntity = extractOsintEntities(question).find((e) =>
+        OSINT_LOOKUP_SUPPORTED_TYPES.has(e.type)
+      );
+      const inputIndicator = lookupValue.trim()
+        ? (() => {
+            const t =
+              lookupType === 'auto'
+                ? detectOsintIndicatorType(lookupValue.trim())
+                : lookupType;
+            return t ? { type: t, value: lookupValue.trim() } : null;
+          })()
+        : null;
+
+      const preferredTarget = questionEntity
+        ? { type: questionEntity.type, value: questionEntity.value }
+        : inputIndicator;
+
+      const matchesActiveDossier =
+        Boolean(activeLookupResult) &&
+        (!preferredTarget ||
+          preferredTarget.value.toLowerCase() ===
+            activeLookupResult!.indicator.value.toLowerCase());
 
       const resp = await assistOsintWithAi({
         question:
           question ||
           'Correlate findings across services, evaluate threat indicators, and propose next lookup pivots & search queries.',
         extractedText: osintInput.trim().slice(0, 8000),
-        indicator: activeLookupResult?.indicator ?? detectedFromInput,
-        providerResults: activeLookupResult?.results ?? [],
+        indicator: matchesActiveDossier
+          ? activeLookupResult?.indicator ?? null
+          : preferredTarget ?? activeLookupResult?.indicator ?? null,
+        providerResults: matchesActiveDossier ? activeLookupResult?.results ?? [] : [],
         graphNodes: graph.nodes.map((n) => n.text).filter(Boolean).slice(0, 40),
+        useWebSearch: aiOsintUseWebSearch,
       });
+
+      if (resp.autoLookup) {
+        setActiveLookupResult(resp.autoLookup);
+        setLookupValue(resp.autoLookup.indicator.value);
+        setLookupType(resp.autoLookup.indicator.type);
+        mergeLookupResponseIntoEntities(resp.autoLookup);
+      }
+
       setAiOsintResult(resp);
-      onNotify('AI OSINT analysis & next-step pivots ready.');
+      onNotify(
+        resp.autoLookup
+          ? `AI analyzed ${resp.autoLookup.indicator.value} with live OSINT telemetry & next pivots.`
+          : 'AI OSINT analysis & next-step pivots ready.'
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'AI OSINT request failed.';
       setAiOsintError(msg);
+      onNotify(msg);
     } finally {
       setAiOsintLoading(false);
     }
@@ -1719,9 +1791,9 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                           <input
                             type="checkbox"
                             checked={selected}
-                            onChange={() => {}}
+                            readOnly
                             aria-label={`Include ${prov.name}`}
-                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0"
+                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 pointer-events-none"
                           />
                           <span className="text-xs font-semibold truncate">{prov.name}</span>
                         </div>
@@ -1967,38 +2039,50 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
               </div>
 
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Ask Gemini to synthesize multi-provider OSINT results, correlate infrastructure leads,
-                suggest search dorks, and propose 1-click follow-up lookups grounded in observed telemetry.
+                Ask Gemini to research targets with optional Google Search grounding, auto-run live
+                OSINT telemetry on detected indicators, and propose 1-click follow-up pivots.
               </p>
 
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  {
-                    label: 'Analyze Active Dossier',
-                    q: 'Synthesize the active OSINT dossier across providers, highlight anomalies or shared infrastructure, and rank the highest-value next lookups.',
-                  },
-                  {
-                    label: 'Find Pivots & Dorks',
-                    q: 'Identify concrete infrastructure pivots (domains, IPs, CIDRs, hashes) and generate targeted Google, Shodan, Censys, and GitHub search queries.',
-                  },
-                  {
-                    label: 'Triage Threat Risk',
-                    q: 'Assess defensive risk posture from all gathered telemetry and list evidence-backed findings.',
-                  },
-                ].map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    disabled={aiOsintLoading}
-                    onClick={() => {
-                      setAiOsintPrompt(preset.q);
-                      void handleRunAiOsint(preset.q);
-                    }}
-                    className="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/40 disabled:opacity-50"
-                  >
-                    {preset.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    {
+                      label: 'Analyze Active Dossier',
+                      q: 'Synthesize the active OSINT dossier across providers, highlight anomalies or shared infrastructure, and rank the highest-value next lookups.',
+                    },
+                    {
+                      label: 'Find Pivots & Dorks',
+                      q: 'Identify concrete infrastructure pivots (domains, IPs, CIDRs, hashes) and generate targeted Google, Shodan, Censys, and GitHub search queries.',
+                    },
+                    {
+                      label: 'Triage Threat Risk',
+                      q: 'Assess defensive risk posture from all gathered telemetry and list evidence-backed findings.',
+                    },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      disabled={aiOsintLoading}
+                      onClick={() => {
+                        setAiOsintPrompt(preset.q);
+                        void handleRunAiOsint(preset.q);
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/40 disabled:opacity-50"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={aiOsintUseWebSearch}
+                    onChange={(e) => setAiOsintUseWebSearch(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  Include Google Search Grounding
+                </label>
               </div>
 
               <div className="flex flex-col sm:flex-row gap-2">
@@ -2012,7 +2096,7 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                       void handleRunAiOsint();
                     }
                   }}
-                  placeholder="Ask AI about active results, pasted logs, or next OSINT pivots (e.g. 'Find hosting & certificate pivots for this domain')..."
+                  placeholder="Ask AI about any domain, IP, hash, org, or active dossier (e.g. 'Investigate cloudflare.com hosting & security advisories')..."
                   className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
                 />
                 <button
@@ -2145,6 +2229,31 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                             </button>
                           </div>
                         ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {aiOsintResult.webSources && aiOsintResult.webSources.length > 0 && (
+                    <div className="space-y-2">
+                      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        Web Grounding Sources
+                      </h3>
+                      <div className="flex flex-wrap gap-2">
+                        {aiOsintResult.webSources
+                          .filter((src) => isSafeExternalUrl(src.url))
+                          .map((src, idx) => (
+                            <a
+                              key={`${src.url}:${idx}`}
+                              href={src.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-blue-600 dark:text-blue-400 hover:underline max-w-full"
+                            >
+                              <Globe className="w-3 h-3 shrink-0" />
+                              <span className="truncate max-w-[240px]">{src.title}</span>
+                              <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                            </a>
+                          ))}
                       </div>
                     </div>
                   )}

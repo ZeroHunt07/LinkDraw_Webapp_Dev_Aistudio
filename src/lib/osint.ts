@@ -310,23 +310,38 @@ export function runOsintStructuralDerivation(entity: OsintEntity): TransformResu
   return { parentEntity: entity, relationLabel, derivedEntities: derived };
 }
 
-async function getAuthHeaders(): Promise<Record<string, string>> {
+async function getAuthHeaders(forceRefresh = false): Promise<Record<string, string>> {
   const user = auth.currentUser;
   if (!user) {
     throw new Error('Sign in with Google to use OSINT intelligence lookups.');
   }
-  const token = await user.getIdToken();
+  const token = await user.getIdToken(forceRefresh);
   return {
     Authorization: `Bearer ${token}`,
   };
 }
 
-export async function fetchOsintProviders(): Promise<OsintProviderInfo[]> {
-  const headers = await getAuthHeaders();
-  const resp = await fetch('/api/osint/providers', {
-    method: 'GET',
-    headers,
-  });
+async function fetchOsintJson<T>(
+  url: string,
+  options: { method: 'GET' | 'POST'; body?: string; fallbackError: string }
+): Promise<T> {
+  const makeRequest = async (forceRefresh: boolean) => {
+    const authHeaders = await getAuthHeaders(forceRefresh);
+    return fetch(url, {
+      method: options.method,
+      headers: {
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...authHeaders,
+      },
+      ...(options.body ? { body: options.body } : {}),
+    });
+  };
+
+  let resp = await makeRequest(false);
+  if (resp.status === 401) {
+    resp = await makeRequest(true);
+  }
+
   let payload: unknown = null;
   try {
     payload = await resp.json();
@@ -340,11 +355,18 @@ export async function fetchOsintProviders(): Promise<OsintProviderInfo[]> {
       'error' in payload &&
       typeof (payload as { error?: unknown }).error === 'string'
         ? (payload as { error: string }).error
-        : `Failed to load OSINT providers (${resp.status}).`;
+        : `${options.fallbackError} (${resp.status}).`;
     throw new Error(serverErr);
   }
-  const providers = (payload as { providers?: OsintProviderInfo[] } | null)?.providers;
-  return Array.isArray(providers) ? providers : [];
+  return payload as T;
+}
+
+export async function fetchOsintProviders(): Promise<OsintProviderInfo[]> {
+  const payload = await fetchOsintJson<{ providers?: OsintProviderInfo[] } | null>(
+    '/api/osint/providers',
+    { method: 'GET', fallbackError: 'Failed to load OSINT providers' }
+  );
+  return Array.isArray(payload?.providers) ? payload.providers : [];
 }
 
 export async function runMultiServiceOsintLookup(
@@ -352,34 +374,13 @@ export async function runMultiServiceOsintLookup(
   value: string,
   providers?: string[]
 ): Promise<OsintLookupResponse> {
-  const authHeaders = await getAuthHeaders();
-  const resp = await fetch('/api/osint/lookup', {
+  return fetchOsintJson<OsintLookupResponse>('/api/osint/lookup', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...authHeaders,
-    },
     body: JSON.stringify({
       indicatorType,
       value,
       ...(providers && providers.length > 0 ? { providers } : {}),
     }),
+    fallbackError: 'OSINT lookup failed',
   });
-  let payload: unknown = null;
-  try {
-    payload = await resp.json();
-  } catch {
-    // Non-JSON response
-  }
-  if (!resp.ok) {
-    const serverErr =
-      payload &&
-      typeof payload === 'object' &&
-      'error' in payload &&
-      typeof (payload as { error?: unknown }).error === 'string'
-        ? (payload as { error: string }).error
-        : `OSINT lookup failed (${resp.status}).`;
-    throw new Error(serverErr);
-  }
-  return payload as OsintLookupResponse;
 }

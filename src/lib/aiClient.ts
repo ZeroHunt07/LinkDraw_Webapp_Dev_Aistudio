@@ -1,5 +1,9 @@
 import { auth } from './firebase';
-import type { OsintIndicatorType, OsintProviderResult } from './osint';
+import type {
+  OsintIndicatorType,
+  OsintLookupResponse,
+  OsintProviderResult,
+} from './osint';
 
 export interface GeneratedDiagramNodeSpec {
   refId: string;
@@ -65,15 +69,24 @@ async function callAiEndpoint<TReq, TRes>(endpoint: string, body: TReq): Promise
   if (!user) {
     throw new Error('Sign in with Google to use AI features.');
   }
-  const token = await user.getIdToken();
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(body),
-  });
+  const serializedBody = JSON.stringify(body);
+  const makeRequest = async (forceRefresh: boolean) => {
+    const token = await user.getIdToken(forceRefresh);
+    return fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: serializedBody,
+    });
+  };
+
+  let resp = await makeRequest(false);
+  if (resp.status === 401) {
+    resp = await makeRequest(true);
+  }
+
   let payload: unknown = null;
   try {
     payload = await resp.json();
@@ -148,6 +161,11 @@ export interface OsintAssistResponse {
     reason: string;
     tags: string[];
   }[];
+  webSources?: {
+    title: string;
+    url: string;
+  }[];
+  autoLookup?: OsintLookupResponse;
 }
 
 export function assistNoteWithAi(req: {
@@ -172,6 +190,7 @@ export function assistOsintWithAi(req: {
   indicator?: { type: string; value: string } | null;
   providerResults?: OsintProviderResult[];
   graphNodes?: string[];
+  useWebSearch?: boolean;
 }): Promise<OsintAssistResponse> {
   return callAiEndpoint('/api/ai/osint-assist', req);
 }

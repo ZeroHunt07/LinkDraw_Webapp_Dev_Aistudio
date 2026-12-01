@@ -152,48 +152,71 @@ async function verifyFirebaseIdToken(token: string): Promise<VerifiedAuthUser> {
   };
 }
 
-// Per-user sliding-window rate limiter (24 requests / 60s)
-const userRateBuckets = new Map<string, number[]>();
+// Scoped per-user sliding-window rate limiters (separate buckets so OSINT metadata/lookups never starve AI)
+const rateBucketsByScope = new Map<string, number[]>();
 
-function checkRateLimit(uid: string): boolean {
+function checkRateLimit(uid: string, scope: 'ai' | 'osint_lookup' | 'osint_meta', maxPerMin: number): boolean {
   const now = Date.now();
   const cutoff = now - 60_000;
-  const recent = (userRateBuckets.get(uid) ?? []).filter((ts) => ts > cutoff);
-  if (recent.length >= 24) {
-    userRateBuckets.set(uid, recent);
+  const key = `${scope}:${uid}`;
+  const recent = (rateBucketsByScope.get(key) ?? []).filter((ts) => ts > cutoff);
+  if (recent.length >= maxPerMin) {
+    rateBucketsByScope.set(key, recent);
     return false;
   }
   recent.push(now);
-  userRateBuckets.set(uid, recent);
+  rateBucketsByScope.set(key, recent);
   return true;
 }
 
 type AuthedRequest = Request & { authUser?: VerifiedAuthUser };
 
-async function requireAuthAndRateLimit(req: AuthedRequest, res: Response, next: NextFunction) {
-  try {
-    const authHeader = req.headers.authorization || '';
-    if (!authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Authentication required. Please sign in.' });
-      return;
+function createAuthMiddleware(
+  scope: 'ai' | 'osint_lookup' | 'osint_meta',
+  maxPerMin: number,
+  rateMessage: string
+) {
+  return async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      if (!authHeader.startsWith('Bearer ')) {
+        res.status(401).json({ error: 'Authentication required. Please sign in.' });
+        return;
+      }
+      const token = authHeader.slice(7).trim();
+      if (!token) {
+        res.status(401).json({ error: 'Missing authentication token.' });
+        return;
+      }
+      const user = await verifyFirebaseIdToken(token);
+      if (!checkRateLimit(user.uid, scope, maxPerMin)) {
+        res.status(429).json({ error: rateMessage });
+        return;
+      }
+      req.authUser = user;
+      next();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unauthorized request.';
+      res.status(401).json({ error: msg });
     }
-    const token = authHeader.slice(7).trim();
-    if (!token) {
-      res.status(401).json({ error: 'Missing authentication token.' });
-      return;
-    }
-    const user = await verifyFirebaseIdToken(token);
-    if (!checkRateLimit(user.uid)) {
-      res.status(429).json({ error: 'Rate limit exceeded. Please wait a minute before making more AI requests.' });
-      return;
-    }
-    req.authUser = user;
-    next();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unauthorized request.';
-    res.status(401).json({ error: msg });
-  }
+  };
 }
+
+const requireAuthAndRateLimit = createAuthMiddleware(
+  'ai',
+  30,
+  'AI rate limit reached. Please wait a minute before making more requests.'
+);
+const requireOsintLookupAuth = createAuthMiddleware(
+  'osint_lookup',
+  60,
+  'OSINT lookup rate limit reached. Please wait a minute before running more lookups.'
+);
+const requireOsintMetaAuth = createAuthMiddleware(
+  'osint_meta',
+  180,
+  'Too many service refresh requests. Please wait a moment.'
+);
 
 function createGeminiClient(): GoogleGenAI {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -234,7 +257,21 @@ function parseJsonResponse<T>(text: string | undefined): T {
   if (!text || !text.trim()) {
     throw new Error('Model returned an empty response.');
   }
-  return JSON.parse(text) as T;
+  let cleaned = text.trim();
+  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    cleaned = fenceMatch[1].trim();
+  }
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+    }
+    throw new Error('Model returned malformed JSON.');
+  }
 }
 
 function sanitizeString(val: unknown, maxLen: number): string {
@@ -646,6 +683,90 @@ function validateOsintInput(
     }
   }
   return { error: 'Unsupported indicator type for OSINT lookup.' };
+}
+
+function detectFirstOsintIndicatorFromText(
+  text: string
+): { type: OsintIndicatorType; value: string } | null {
+  if (!text || !text.trim()) return null;
+  const patterns: Array<{ type: OsintIndicatorType; re: RegExp }> = [
+    { type: 'sha256', re: /\b[A-Fa-f0-9]{64}\b/g },
+    { type: 'url', re: /\bhttps?:\/\/[^\s<>"'`)\]}]+/gi },
+    { type: 'email', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g },
+    {
+      type: 'cidr',
+      re: /\b(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)){3}\/(?:3[0-2]|[12]?\d)\b/g,
+    },
+    {
+      type: 'ipv4',
+      re: /\b(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)){3}\b/g,
+    },
+    { type: 'bitcoin', re: /\b(?:1|3)[a-km-zA-HJ-NP-Z1-9]{25,34}\b|\bbc1[a-z0-9]{25,59}\b/gi },
+    {
+      type: 'domain',
+      re: /\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,24}\b/gi,
+    },
+  ];
+
+  for (const { type, re } of patterns) {
+    const matches = text.match(re);
+    if (!matches) continue;
+    for (const raw of matches) {
+      const cleaned = type === 'url' ? raw.replace(/[.,;:!?]+$/, '') : raw;
+      const checked = validateOsintInput(type, cleaned);
+      if (!('error' in checked)) {
+        return checked;
+      }
+    }
+  }
+  return null;
+}
+
+async function executeOsintLookup(
+  validated: { type: OsintIndicatorType; value: string },
+  requestedIds: string[] | null = null
+) {
+  const effectiveType: OsintIndicatorType =
+    validated.type === 'cidr' ? 'ipv4' : validated.type;
+
+  const targetProviders = OSINT_PROVIDERS.filter((p) => {
+    if (!p.supportedTypes.includes(effectiveType)) return false;
+    if (requestedIds && requestedIds.length > 0) return requestedIds.includes(p.id);
+    return true;
+  });
+
+  const settled = await Promise.all(
+    targetProviders.map((meta) => runSingleOsintProvider(meta, validated))
+  );
+
+  const rank: Record<OsintRiskLevel, number> = {
+    unknown: 0,
+    clean: 1,
+    low: 2,
+    medium: 3,
+    high: 4,
+  };
+  let aggregateRisk: OsintRiskLevel = 'unknown';
+  const allDiscovered: OsintDiscoveredEntity[] = [];
+
+  for (const item of settled) {
+    if (item.status === 'ok' && rank[item.riskLevel] > rank[aggregateRisk]) {
+      aggregateRisk = item.riskLevel;
+    }
+    for (const ent of item.discoveredEntities) {
+      if (!allDiscovered.some((e) => e.type === ent.type && e.value === ent.value)) {
+        allDiscovered.push(ent);
+      }
+    }
+  }
+
+  return {
+    indicator: validated,
+    checkedAt: new Date().toISOString(),
+    aggregateRisk,
+    results: settled,
+    discoveredEntities: allDiscovered,
+  };
 }
 
 async function fetchProviderJson(
@@ -2924,24 +3045,50 @@ Do NOT use unsupported Excel functions like VLOOKUP or XLOOKUP. Only output cell
     }
   });
 
-  // 4c. AI OSINT Investigation Copilot
+  // 4c. AI OSINT Investigation Copilot (Auto-runs live lookups + optional Google Search Grounding + structured synthesis)
   app.post('/api/ai/osint-assist', requireAuthAndRateLimit, async (req: AuthedRequest, res) => {
     try {
       const question = sanitizeString(req.body?.question, 1200);
       const extractedText = sanitizeString(req.body?.extractedText, 8000);
+      const useWebSearch = req.body?.useWebSearch !== false;
       const indicatorRaw = req.body?.indicator;
-      const indicator =
+      const parsedIndicator =
         indicatorRaw && typeof indicatorRaw === 'object'
-          ? {
-              type: sanitizeString((indicatorRaw as { type?: unknown }).type, 32),
-              value: sanitizeString((indicatorRaw as { value?: unknown }).value, 240),
-            }
+          ? validateOsintInput(
+              (indicatorRaw as { type?: unknown }).type,
+              (indicatorRaw as { value?: unknown }).value
+            )
           : null;
+      let resolvedIndicator =
+        parsedIndicator && !('error' in parsedIndicator) ? parsedIndicator : null;
+
+      if (!resolvedIndicator) {
+        resolvedIndicator =
+          detectFirstOsintIndicatorFromText(question) ??
+          detectFirstOsintIndicatorFromText(extractedText);
+      }
 
       const rawResults = Array.isArray(req.body?.providerResults)
         ? req.body.providerResults.slice(0, 32)
         : [];
-      const summarizedResults = rawResults
+
+      let autoLookupPayload: Awaited<ReturnType<typeof executeOsintLookup>> | null = null;
+      let effectiveRawResults = rawResults;
+
+      // If no dossier was supplied (or user asked about a different target), automatically run live OSINT lookups
+      if (resolvedIndicator && effectiveRawResults.length === 0) {
+        const activeIds = OSINT_PROVIDERS.filter(
+          (p) => !p.requiresKey || Boolean(getOptionalSecret(p.envVarName))
+        ).map((p) => p.id);
+        try {
+          autoLookupPayload = await executeOsintLookup(resolvedIndicator, activeIds);
+          effectiveRawResults = autoLookupPayload.results;
+        } catch {
+          // Proceed even if upstream free resolvers fail
+        }
+      }
+
+      const summarizedResults = effectiveRawResults
         .map((r: unknown) => {
           if (!r || typeof r !== 'object') return null;
           const obj = r as {
@@ -2990,20 +3137,83 @@ Do NOT use unsupported Excel functions like VLOOKUP or XLOOKUP. Only output cell
             .filter(Boolean)
         : [];
 
-      if (!question && !extractedText && !indicator?.value && summarizedResults.length === 0) {
+      if (
+        !question &&
+        !extractedText &&
+        !resolvedIndicator?.value &&
+        summarizedResults.length === 0 &&
+        graphNodes.length === 0
+      ) {
         res.status(400).json({
-          error: 'Run a lookup, enter an indicator/log snippet, or ask a question first.',
+          error:
+            'Enter a target domain, IP, hash, question, or paste logs/indicators before running AI OSINT.',
         });
         return;
       }
 
       const ai = createGeminiClient();
+
+      // Optional live Google Search grounding step to uncover public OSINT context & URLs
+      let webSearchNotes = '';
+      const webSources: Array<{ title: string; url: string }> = [];
+      if (useWebSearch && (question || resolvedIndicator?.value || extractedText)) {
+        try {
+          const searchSubject = resolvedIndicator?.value
+            ? `${resolvedIndicator.type.toUpperCase()} "${resolvedIndicator.value}"`
+            : extractedText.slice(0, 240);
+          const searchPrompt = [
+            'Conduct defensive open-source intelligence (OSINT) web research on this target/question and summarize verifiable public facts (ownership, organization, reputation, security advisories, infrastructure context).',
+            searchSubject ? `Target: ${searchSubject}` : '',
+            question ? `Question: ${question}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+          const groundedResp = await ai.models.generateContent({
+            model: AI_MODEL,
+            contents: searchPrompt,
+            config: {
+              tools: [{ googleSearch: {} }],
+            },
+          });
+          webSearchNotes = sanitizeString(groundedResp.text, 3500);
+
+          const chunks = (
+            groundedResp.candidates?.[0]?.groundingMetadata?.groundingChunks ?? []
+          ) as Array<{ web?: { uri?: string; title?: string } }>;
+          const seenUrls = new Set<string>();
+          for (const ch of chunks) {
+            const uri = ch?.web?.uri;
+            if (!uri || seenUrls.has(uri)) continue;
+            try {
+              const parsedUrl = new URL(uri);
+              if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') continue;
+              seenUrls.add(uri);
+              webSources.push({
+                title: sanitizeString(ch.web?.title, 120) || parsedUrl.hostname,
+                url: uri,
+              });
+              if (webSources.length >= 8) break;
+            } catch {
+              // ignore invalid URL
+            }
+          }
+        } catch {
+          // Grounded search is best-effort; continue with live OSINT telemetry & structured synthesis
+        }
+      }
+
       const promptParts = [
-        question ? `Analyst Request: ${question}` : 'Analyze all supplied OSINT telemetry and suggest verified next investigation pivots.',
-        indicator?.value ? `Primary Indicator: ${indicator.type.toUpperCase()} = ${indicator.value}` : '',
-        summarizedResults.length > 0
-          ? `Observed Provider Dossier (${summarizedResults.length} services): ${JSON.stringify(summarizedResults)}`
+        question
+          ? `Analyst Request: ${question}`
+          : 'Analyze all supplied OSINT telemetry and web research, and suggest verified next investigation pivots.',
+        resolvedIndicator?.value
+          ? `Primary Indicator: ${resolvedIndicator.type.toUpperCase()} = ${resolvedIndicator.value}`
           : '',
+        summarizedResults.length > 0
+          ? `Observed Multi-Provider OSINT Dossier (${summarizedResults.length} services): ${JSON.stringify(summarizedResults)}`
+          : '',
+        webSearchNotes ? `Live Google Search Grounding Context:\n${webSearchNotes}` : '',
         extractedText ? `Supplied Text / OCR / Logs:\n${extractedText}` : '',
         graphNodes.length > 0 ? `Existing Canvas Graph Nodes: ${JSON.stringify(graphNodes)}` : '',
       ].filter(Boolean);
@@ -3014,10 +3224,10 @@ Do NOT use unsupported Excel functions like VLOOKUP or XLOOKUP. Only output cell
         config: {
           systemInstruction: `You are a defensive OSINT & threat intelligence copilot inside LinkDraw.
 Rules:
-1. Ground every factual statement about observed infrastructure, ASN, DNS, hashes, or reputation strictly in the supplied dossier or text. Never invent live scan results, open ports, or WHOIS facts not present in the input.
-2. In recommendedPivots, propose 1-6 concrete next indicators to look up inside LinkDraw using ONLY indicatorType values: ipv4, domain, url, email, sha256, bitcoin, cidr. Prefer entities explicitly discovered in DNS/RDAP/cert/logs or parent domains/subdomains/IPs worth checking next.
+1. Ground every factual statement strictly in the supplied multi-provider dossier, live Google Search context, or user-supplied text. Never fabricate unverified breaches, open ports, or scan results.
+2. In recommendedPivots, propose 1-6 concrete next indicators to look up inside LinkDraw using ONLY indicatorType values: ipv4, domain, url, email, sha256, bitcoin, cidr. Prefer entities discovered in DNS/RDAP/cert/web results or parent domains/IPs worth investigating next.
 3. In searchQueries, suggest practical read-only dorks/queries analysts can copy into Google, Shodan, Censys, crt.sh, Wayback Machine, or GitHub to investigate further.
-4. In suggestedNodes, suggest 2-6 clean canvas nodes representing key actors, infrastructure clusters, or hypotheses with safe shapes (rounded, rectangle, diamond, hexagon, cylinder, cloud).`,
+4. In suggestedNodes, suggest 2-6 clean canvas nodes representing key actors, infrastructure clusters, or findings with safe shapes (rounded, rectangle, diamond, hexagon, cylinder, cloud).`,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -3095,7 +3305,7 @@ Rules:
       ]);
 
       res.json({
-        executiveBrief: sanitizeString(parsed.executiveBrief, 1800),
+        executiveBrief: sanitizeString(parsed.executiveBrief, 2200),
         riskAssessment: sanitizeString(parsed.riskAssessment, 400),
         corroboratedFindings: (parsed.corroboratedFindings ?? [])
           .slice(0, 10)
@@ -3131,6 +3341,8 @@ Rules:
               : [],
           }))
           .filter((n) => n.label.length > 0),
+        webSources,
+        ...(autoLookupPayload ? { autoLookup: autoLookupPayload } : {}),
       });
     } catch (err) {
       handleAiRouteError(res, err);
@@ -3138,7 +3350,7 @@ Rules:
   });
 
   // 5. OSINT Provider Capabilities (boolean status only — never returns keys)
-  app.get('/api/osint/providers', requireAuthAndRateLimit, (_req: AuthedRequest, res) => {
+  app.get('/api/osint/providers', requireOsintMetaAuth, (_req: AuthedRequest, res) => {
     const list = OSINT_PROVIDERS.map((p) => ({
       id: p.id,
       name: p.name,
@@ -3153,7 +3365,7 @@ Rules:
   });
 
   // 6. OSINT Multi-Provider Intelligence Lookup Proxy
-  app.post('/api/osint/lookup', requireAuthAndRateLimit, async (req: AuthedRequest, res) => {
+  app.post('/api/osint/lookup', requireOsintLookupAuth, async (req: AuthedRequest, res) => {
     try {
       const validated = validateOsintInput(req.body?.indicatorType, req.body?.value);
       if ('error' in validated) {
@@ -3167,47 +3379,8 @@ Rules:
             .filter(Boolean)
         : null;
 
-      const effectiveType: OsintIndicatorType =
-        validated.type === 'cidr' ? 'ipv4' : validated.type;
-
-      const targetProviders = OSINT_PROVIDERS.filter((p) => {
-        if (!p.supportedTypes.includes(effectiveType)) return false;
-        if (requestedIds && requestedIds.length > 0) return requestedIds.includes(p.id);
-        return true;
-      });
-
-      const settled = await Promise.all(
-        targetProviders.map((meta) => runSingleOsintProvider(meta, validated))
-      );
-
-      const rank: Record<OsintRiskLevel, number> = {
-        unknown: 0,
-        clean: 1,
-        low: 2,
-        medium: 3,
-        high: 4,
-      };
-      let aggregateRisk: OsintRiskLevel = 'unknown';
-      const allDiscovered: OsintDiscoveredEntity[] = [];
-
-      for (const item of settled) {
-        if (item.status === 'ok' && rank[item.riskLevel] > rank[aggregateRisk]) {
-          aggregateRisk = item.riskLevel;
-        }
-        for (const ent of item.discoveredEntities) {
-          if (!allDiscovered.some((e) => e.type === ent.type && e.value === ent.value)) {
-            allDiscovered.push(ent);
-          }
-        }
-      }
-
-      res.json({
-        indicator: validated,
-        checkedAt: new Date().toISOString(),
-        aggregateRisk,
-        results: settled,
-        discoveredEntities: allDiscovered,
-      });
+      const result = await executeOsintLookup(validated, requestedIds);
+      res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'OSINT lookup failed.';
       res.status(502).json({ error: msg });
