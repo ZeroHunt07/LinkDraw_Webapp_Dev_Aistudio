@@ -3419,10 +3419,10 @@ export function drawCalendarNodeContent(
   const w = node.w;
   const h = node.h;
   const cal = node.calendarData;
+  const nowLocal = new Date();
+  const localYm = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}`;
   const monthStr =
-    cal?.month && /^\d{4}-\d{2}$/.test(cal.month)
-      ? cal.month
-      : new Date().toISOString().slice(0, 7);
+    cal?.month && /^\d{4}-\d{2}$/.test(cal.month) ? cal.month : localYm;
   const [yrStr, moStr] = monthStr.split('-');
   const year = Number(yrStr) || new Date().getFullYear();
   const monthIdx = (Number(moStr) || 1) - 1;
@@ -3513,7 +3513,7 @@ export function drawCalendarNodeContent(
   const totalCells = firstDow + daysInMonth;
   const rowsCount = Math.max(5, Math.ceil(totalCells / 7));
   const rowH = gridH / rowsCount;
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
 
   for (let day = 1; day <= daysInMonth; day++) {
     const slot = firstDow + day - 1;

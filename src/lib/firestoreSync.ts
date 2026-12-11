@@ -185,9 +185,9 @@ export function encodeNodePayload(node: GraphNode): Record<string, unknown> {
   }
   if (node.calendarData && typeof node.calendarData === 'object') {
     const rawMonth = String(node.calendarData.month ?? '').trim();
-    const safeMonth = /^\d{4}-\d{2}$/.test(rawMonth)
-      ? rawMonth
-      : new Date().toISOString().slice(0, 7);
+    const nowLocal = new Date();
+    const localYm = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}`;
+    const safeMonth = /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : localYm;
     payload.calendarData = {
       month: safeMonth,
       events: (Array.isArray(node.calendarData.events) ? node.calendarData.events : [])
@@ -304,9 +304,9 @@ export function decodeNodePayload(id: string, p: Record<string, unknown>): Graph
   let calendarData: GraphNode['calendarData'] = null;
   if (rawCalObj && typeof rawCalObj === 'object') {
     const rawMonth = String(rawCalObj.month ?? '').trim();
-    const safeMonth = /^\d{4}-\d{2}$/.test(rawMonth)
-      ? rawMonth
-      : new Date().toISOString().slice(0, 7);
+    const nowLocal = new Date();
+    const localYm = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}`;
+    const safeMonth = /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : localYm;
     const rawEvents = Array.isArray(rawCalObj.events) ? rawCalObj.events : [];
     calendarData = {
       month: safeMonth,

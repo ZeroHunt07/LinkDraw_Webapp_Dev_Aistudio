@@ -57,6 +57,20 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
           rows: node.tableData.rows.map((r) => [...r]),
         }
       : null,
+    calendarData: node.calendarData
+      ? {
+          month: node.calendarData.month,
+          events: node.calendarData.events.map((ev) => ({ ...ev })),
+        }
+      : node.calendarData,
+    mapData: node.mapData
+      ? {
+          center: { ...node.mapData.center },
+          zoom: node.mapData.zoom,
+          ...(node.mapData.mapType ? { mapType: node.mapData.mapType } : {}),
+          locations: node.mapData.locations.map((loc) => ({ ...loc })),
+        }
+      : node.mapData,
   }));
   const [tagsInput, setTagsInput] = useState(node.tags.join(', '));
   const [newMetaKey, setNewMetaKey] = useState('');
@@ -719,8 +733,17 @@ export const NodeInspectorModal: React.FC<NodeInspectorProps> = ({
           defaultCenter={{ x: draft.x, y: draft.y }}
           onInsertNode={() => undefined}
           onUpdateNode={(updated) => {
-            setDraft(updated);
-            setMediaStudioTab(null);
+            const parsedTags = tagsInput
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const merged: GraphNode = {
+              ...updated,
+              tags: parsedTags.length > 0 ? parsedTags : updated.tags,
+              updatedAt: Date.now(),
+            };
+            setDraft(merged);
+            onUpdate(merged);
           }}
           onClose={() => setMediaStudioTab(null)}
         />

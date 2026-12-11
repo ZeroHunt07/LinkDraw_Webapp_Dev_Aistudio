@@ -4797,7 +4797,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         <MediaDataStudioModal
           mode={mediaStudioState.mode}
           initialTab={mediaStudioState.tab}
-          editingNode={mediaStudioState.node}
+          editingNode={
+            mediaStudioState.node
+              ? graph.nodes.find((n) => n.id === mediaStudioState.node!.id) ?? mediaStudioState.node
+              : null
+          }
           defaultCenter={getViewportWorldCenter()}
           onInsertNode={(newNode) => {
             const g = liveGraphRef.current;

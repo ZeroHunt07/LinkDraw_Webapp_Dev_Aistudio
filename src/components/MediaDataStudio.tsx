@@ -434,8 +434,10 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
         events: editingNode.calendarData.events.map((e) => ({ ...e })),
       };
     }
+    const nowLocal = new Date();
+    const localYm = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}`;
     return {
-      month: new Date().toISOString().slice(0, 7),
+      month: localYm,
       events: [],
     };
   });
@@ -444,6 +446,26 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
   );
   const [calendarHeight, setCalendarHeight] = useState<number>(
     editingNode?.shape === 'calendar' ? Math.max(170, editingNode.h) : 250
+  );
+  const [calendarLastSavedAt, setCalendarLastSavedAt] = useState<number | null>(null);
+  const calendarFlushRef = useRef<(() => CalendarData) | null>(null);
+
+  const persistCalendarEdit = useCallback(
+    (nextCal: CalendarData, opts?: { title?: string; w?: number; h?: number }) => {
+      if (mode !== 'edit' || !editingNode) return;
+      const cleanTitle = (opts?.title ?? calendarTitle).trim() || 'Calendar';
+      onUpdateNode({
+        ...editingNode,
+        shape: 'calendar',
+        text: cleanTitle,
+        w: opts?.w ?? calendarWidth,
+        h: opts?.h ?? calendarHeight,
+        calendarData: nextCal,
+        updatedAt: Date.now(),
+      });
+      setCalendarLastSavedAt(Date.now());
+    },
+    [calendarHeight, calendarTitle, calendarWidth, editingNode, mode, onUpdateNode]
   );
 
   // --- Map & Locations state ---
@@ -1019,6 +1041,8 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
 
     if (activeTab === 'calendar') {
       const cleanTitle = calendarTitle.trim() || 'Calendar';
+      const flushedCalendar = calendarFlushRef.current ? calendarFlushRef.current() : calendarData;
+      setCalendarData(flushedCalendar);
       if (mode === 'edit' && editingNode) {
         onUpdateNode({
           ...editingNode,
@@ -1026,7 +1050,7 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
           text: cleanTitle,
           w: calendarWidth,
           h: calendarHeight,
-          calendarData,
+          calendarData: flushedCalendar,
           updatedAt: now,
         });
       } else {
@@ -1042,7 +1066,7 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
           borderColor: '#2563eb',
           borderWidth: 1.5,
           filled: true,
-          calendarData,
+          calendarData: flushedCalendar,
           tags: ['calendar'],
           metadata: {},
           layer: 'Data',
@@ -2659,13 +2683,20 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
               title={calendarTitle}
               onChangeTitle={setCalendarTitle}
               calendarData={calendarData}
-              onChangeCalendarData={setCalendarData}
+              onChangeCalendarData={(nextCal) => {
+                setCalendarData(nextCal);
+                persistCalendarEdit(nextCal);
+              }}
               cardWidth={calendarWidth}
               cardHeight={calendarHeight}
               onChangeCardSize={(w, h) => {
                 setCalendarWidth(w);
                 setCalendarHeight(h);
+                persistCalendarEdit(calendarData, { w, h });
               }}
+              flushPendingRef={calendarFlushRef}
+              isEditMode={mode === 'edit'}
+              lastSavedAt={calendarLastSavedAt}
               onSpawnEventsAsNodes={
                 onSpawnSubNodes
                   ? (events) => {
@@ -2810,7 +2841,7 @@ export const MediaDataStudioModal: React.FC<MediaDataStudioModalProps> = ({
             onClick={onClose}
             className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            Cancel
+            {mode === 'edit' && activeTab === 'calendar' ? 'Close' : 'Cancel'}
           </button>
           <button
             type="button"

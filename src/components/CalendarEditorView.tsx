@@ -49,6 +49,17 @@ interface CalendarEditorViewProps {
   cardHeight: number;
   onChangeCardSize: (w: number, h: number) => void;
   onSpawnEventsAsNodes?: (events: CalendarEventItem[]) => void;
+  flushPendingRef?: React.MutableRefObject<(() => CalendarData) | null>;
+  isEditMode?: boolean;
+  lastSavedAt?: number | null;
+}
+
+function getLocalTodayIso(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 function shiftMonth(monthStr: string, delta: number): string {
@@ -66,8 +77,11 @@ export const CalendarEditorView: React.FC<CalendarEditorViewProps> = ({
   cardHeight,
   onChangeCardSize,
   onSpawnEventsAsNodes,
+  flushPendingRef,
+  isEditMode = false,
+  lastSavedAt = null,
 }) => {
-  const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const todayIso = useMemo(() => getLocalTodayIso(), []);
   const activeMonth = /^\d{4}-\d{2}$/.test(calendarData.month)
     ? calendarData.month
     : todayIso.slice(0, 7);
@@ -102,6 +116,48 @@ export const CalendarEditorView: React.FC<CalendarEditorViewProps> = ({
     );
   }, [eventsByDate, selectedDate]);
 
+  const commitDraftEventToData = React.useCallback(
+    (baseData: CalendarData): { data: CalendarData; addedItem: CalendarEventItem | null } => {
+      const cleanTitle = newTitle.trim();
+      if (!cleanTitle) {
+        return { data: baseData, addedItem: null };
+      }
+      const item: CalendarEventItem = {
+        id: makeSafeId('ev'),
+        date: /^\d{4}-\d{2}-\d{2}$/.test(selectedDate) ? selectedDate : `${activeMonth}-01`,
+        title: cleanTitle.slice(0, 140),
+        ...(newTime.trim() ? { time: newTime.trim().slice(0, 24) } : {}),
+        ...(newLocation.trim() ? { location: newLocation.trim().slice(0, 140) } : {}),
+        ...(newNotes.trim() ? { notes: newNotes.trim().slice(0, 300) } : {}),
+        color: newColor,
+      };
+      const nextData: CalendarData = {
+        month: activeMonth,
+        events: [...baseData.events, item],
+      };
+      setNewTitle('');
+      setNewTime('');
+      setNewLocation('');
+      setNewNotes('');
+      return { data: nextData, addedItem: item };
+    },
+    [activeMonth, newColor, newLocation, newNotes, newTime, newTitle, selectedDate]
+  );
+
+  React.useEffect(() => {
+    if (!flushPendingRef) return;
+    flushPendingRef.current = () => {
+      const { data, addedItem } = commitDraftEventToData(calendarData);
+      if (addedItem) {
+        onChangeCalendarData(data);
+      }
+      return data;
+    };
+    return () => {
+      flushPendingRef.current = null;
+    };
+  }, [calendarData, commitDraftEventToData, flushPendingRef, onChangeCalendarData]);
+
   const handleSelectMonth = (nextMonth: string) => {
     onChangeCalendarData({ ...calendarData, month: nextMonth });
     if (!selectedDate.startsWith(nextMonth)) {
@@ -111,25 +167,9 @@ export const CalendarEditorView: React.FC<CalendarEditorViewProps> = ({
 
   const handleAddEvent = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanTitle = newTitle.trim();
-    if (!cleanTitle) return;
-    const item: CalendarEventItem = {
-      id: makeSafeId('ev'),
-      date: selectedDate,
-      title: cleanTitle.slice(0, 140),
-      ...(newTime.trim() ? { time: newTime.trim().slice(0, 24) } : {}),
-      ...(newLocation.trim() ? { location: newLocation.trim().slice(0, 140) } : {}),
-      ...(newNotes.trim() ? { notes: newNotes.trim().slice(0, 300) } : {}),
-      color: newColor,
-    };
-    onChangeCalendarData({
-      ...calendarData,
-      events: [...calendarData.events, item],
-    });
-    setNewTitle('');
-    setNewTime('');
-    setNewLocation('');
-    setNewNotes('');
+    const { data, addedItem } = commitDraftEventToData(calendarData);
+    if (!addedItem) return;
+    onChangeCalendarData(data);
   };
 
   const toggleEventDone = (evId: string) => {
@@ -186,10 +226,20 @@ export const CalendarEditorView: React.FC<CalendarEditorViewProps> = ({
           </select>
         </div>
         <div className="sm:col-span-2 flex justify-end">
-          {onSpawnEventsAsNodes && calendarData.events.length > 0 && (
+          {onSpawnEventsAsNodes && (calendarData.events.length > 0 || newTitle.trim().length > 0) && (
             <button
               type="button"
-              onClick={() => onSpawnEventsAsNodes(selectedDayEvents.length > 0 ? selectedDayEvents : calendarData.events)}
+              onClick={() => {
+                const { data, addedItem } = commitDraftEventToData(calendarData);
+                if (addedItem) {
+                  onChangeCalendarData(data);
+                }
+                const dayEvs = data.events.filter((ev) => ev.date === selectedDate);
+                const toSpawn = dayEvs.length > 0 ? dayEvs : data.events;
+                if (toSpawn.length > 0) {
+                  onSpawnEventsAsNodes(toSpawn);
+                }
+              }}
               title="Spawn selected day events (or all events) onto canvas as linked nodes"
               className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40 whitespace-nowrap"
             >
@@ -312,7 +362,7 @@ export const CalendarEditorView: React.FC<CalendarEditorViewProps> = ({
 
         {/* Right: Selected Day Agenda + Add Event */}
         <div className="lg:col-span-5 flex flex-col gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
-          <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
             <div>
               <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                 Schedule for {selectedDate}
@@ -321,6 +371,12 @@ export const CalendarEditorView: React.FC<CalendarEditorViewProps> = ({
                 {selectedDayEvents.length} event(s) · {calendarData.events.length} total on calendar
               </p>
             </div>
+            {isEditMode && lastSavedAt && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Saved
+              </span>
+            )}
           </div>
 
           {/* Add Event Form */}

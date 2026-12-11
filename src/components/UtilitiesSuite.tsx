@@ -57,7 +57,13 @@ import {
   solveKruskalMST,
   solveTopologicalSort,
 } from '../lib/algorithms';
-import { computeLayoutPositions, type LayoutName } from '../lib/layouts';
+import {
+  computeClusteredLayout,
+  computeLayoutPositions,
+  type ClusterLayoutGroup,
+  type ClusterLayoutMode,
+  type LayoutName,
+} from '../lib/layouts';
 import {
   detectOsintIndicatorType,
   ENTITY_STYLES,
@@ -171,6 +177,22 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
   const [solverSummary, setSolverSummary] = useState<string>('');
   const [showMatrixModal, setShowMatrixModal] = useState(false);
   const [showTimelineModal, setShowTimelineModal] = useState(false);
+
+  // Automatic Node Clustering Layout state
+  const [clusterMode, setClusterMode] = useState<ClusterLayoutMode>('auto');
+  const [clusterGap, setClusterGap] = useState<number>(120);
+  const [clusterColorCode, setClusterColorCode] = useState<boolean>(true);
+  const [lastClusterGroups, setLastClusterGroups] = useState<ClusterLayoutGroup[] | null>(null);
+  const [lastClusterStats, setLastClusterStats] = useState<{
+    interEdges: number;
+    modularity: number;
+    nodeCount: number;
+  } | null>(null);
+
+  useEffect(() => {
+    setLastClusterGroups(null);
+    setLastClusterStats(null);
+  }, [boardId, pageId]);
 
   // OSINT state
   const [osintInput, setOsintInput] = useState('');
@@ -480,6 +502,10 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
   // Apply automated layout cleanly (single atomic commit)
   const applyLayout = (layoutName: LayoutName) => {
     if (graph.nodes.length === 0) return;
+    if (layoutName === 'clustered') {
+      applyClusterLayout();
+      return;
+    }
     const targets = computeLayoutPositions(layoutName, graph.nodes, graph.edges);
     const now = Date.now();
     const nextNodes = graph.nodes.map((n) => {
@@ -494,6 +520,70 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
     });
     onUpdateGraph({ ...graph, nodes: nextNodes }, true);
     onNotify(`Applied ${layoutName} layout.`);
+  };
+
+  const applyClusterLayout = () => {
+    if (graph.nodes.length === 0) return;
+    const preserveBgShapes = new Set([
+      'table',
+      'calendar',
+      'map',
+      'image',
+      'video',
+      'bar_chart',
+      'line_chart',
+      'pie_chart',
+      'scatter_plot',
+      'box_plot',
+    ]);
+    const result = computeClusteredLayout(graph.nodes, graph.edges, {
+      mode: clusterMode,
+      clusterGap,
+      nodeSpacing: 30,
+    });
+    const now = Date.now();
+    const nextNodes = graph.nodes.map((n) => {
+      const dst = result.positions.get(n.id);
+      const cIdx = result.nodeClusterMap.get(n.id);
+      const cluster = cIdx !== undefined ? result.clusters[cIdx] : undefined;
+      let nextNode: GraphNode = dst
+        ? {
+            ...n,
+            x: n.locked ? n.x : Math.round(dst.x * 10) / 10,
+            y: n.locked ? n.y : Math.round(dst.y * 10) / 10,
+            updatedAt: now,
+          }
+        : n;
+
+      if (clusterColorCode && cluster && n.shape !== 'text') {
+        if (preserveBgShapes.has(n.shape)) {
+          nextNode = {
+            ...nextNode,
+            borderColor: cluster.borderColor,
+            borderWidth: Math.max(2.5, n.borderWidth ?? 2.5),
+          };
+        } else {
+          nextNode = {
+            ...nextNode,
+            color: cluster.color,
+            borderColor: cluster.borderColor,
+            borderWidth: Math.max(2, n.borderWidth ?? 2),
+          };
+        }
+      }
+      return nextNode;
+    });
+
+    setLastClusterGroups(result.clusters);
+    setLastClusterStats({
+      interEdges: result.interClusterEdgeCount,
+      modularity: result.modularity,
+      nodeCount: graph.nodes.length,
+    });
+    onUpdateGraph({ ...graph, nodes: nextNodes }, true);
+    onNotify(
+      `Grouped ${graph.nodes.length} node(s) into ${result.clusters.length} distinct visual cluster(s).`
+    );
   };
 
   // Graph Solvers
@@ -1437,7 +1527,7 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
             </div>
 
             {/* Automated Layouts */}
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
               <div className="flex items-center gap-2">
                 <Grid className="w-4 h-4 text-blue-600" />
                 <h2 className="text-sm font-semibold">Automated Graph Layouts</h2>
@@ -1450,16 +1540,131 @@ export const UtilitiesSuite: React.FC<UtilitiesSuiteProps> = ({
                     { id: 'radial', label: 'Radial Concentric' },
                     { id: 'grid', label: 'Grid Matrix' },
                     { id: 'circular', label: 'Circular Ring' },
+                    { id: 'clustered', label: 'Clustered Islands' },
                   ] as const
                 ).map((l) => (
                   <button
                     key={l.id}
                     onClick={() => applyLayout(l.id)}
-                    className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                    className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
                   >
                     {l.label}
                   </button>
                 ))}
+              </div>
+
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Automatic Node Clustering Layout
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Separates connected subgraphs and dense communities into non-overlapping visual clusters.
+                    </p>
+                  </div>
+                  <button
+                    onClick={applyClusterLayout}
+                    disabled={graph.nodes.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Network className="w-3.5 h-3.5" />
+                    Group into Visual Clusters
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-4 text-xs">
+                  <label className="inline-flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                    <span>Strategy</span>
+                    <select
+                      value={clusterMode}
+                      onChange={(e) => setClusterMode(e.target.value as ClusterLayoutMode)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="auto">Auto (Hybrid)</option>
+                      <option value="components">Connected Components</option>
+                      <option value="communities">Modularity Communities</option>
+                    </select>
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                    <span>Island Gap</span>
+                    <select
+                      value={clusterGap}
+                      onChange={(e) => setClusterGap(Number(e.target.value))}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value={80}>Compact (80px)</option>
+                      <option value={120}>Balanced (120px)</option>
+                      <option value={180}>Spacious (180px)</option>
+                    </select>
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-slate-600 dark:text-slate-300 select-none">
+                    <input
+                      type="checkbox"
+                      checked={clusterColorCode}
+                      onChange={(e) => setClusterColorCode(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500"
+                    />
+                    <span>Color-code visual clusters</span>
+                  </label>
+                </div>
+
+                {lastClusterGroups && lastClusterGroups.length > 0 && graph.nodes.length > 0 && (
+                  <div className="pt-1 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+                      <span className="font-mono tabular-nums">
+                        {lastClusterStats?.nodeCount ?? graph.nodes.length} nodes ·{' '}
+                        {lastClusterGroups.length} cluster{lastClusterGroups.length === 1 ? '' : 's'}
+                        {lastClusterStats && lastClusterStats.interEdges > 0
+                          ? ` · ${lastClusterStats.interEdges} inter-cluster edge${lastClusterStats.interEdges === 1 ? '' : 's'}`
+                          : ''}
+                        {lastClusterStats && lastClusterStats.modularity > 0.01
+                          ? ` · Q=${lastClusterStats.modularity.toFixed(2)}`
+                          : ''}
+                      </span>
+                      <button
+                        onClick={() => onHighlightElements([], [])}
+                        className="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap shrink-0"
+                      >
+                        Clear highlight
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+                      {lastClusterGroups.map((cluster) => (
+                        <button
+                          key={cluster.clusterIndex}
+                          onClick={() => {
+                            onHighlightElements(cluster.nodeIds, cluster.internalEdgeIds);
+                            if (cluster.nodeIds[0]) {
+                              onFocusNodeOrEdge(cluster.nodeIds[0], 'node');
+                            }
+                          }}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60 text-left text-xs transition-colors"
+                          title="Click to highlight and focus this cluster on canvas"
+                        >
+                          <span className="inline-flex items-center gap-2 min-w-0">
+                            <span
+                              className="w-2.5 h-2.5 rounded-sm shrink-0 border"
+                              style={{
+                                backgroundColor: cluster.color,
+                                borderColor: cluster.borderColor,
+                              }}
+                            />
+                            <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                              Cluster {cluster.clusterIndex + 1}
+                            </span>
+                          </span>
+                          <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                            {cluster.nodeIds.length}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 

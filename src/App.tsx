@@ -211,6 +211,13 @@ function LinkDrawApp() {
     elementMeta: Map<string, CollabElementMeta>;
   } | null>(null);
   const personalSaveTimerRef = useRef<number | null>(null);
+  const pendingPersonalSaveRef = useRef<{
+    uid: string;
+    boardId: string;
+    title: string;
+    description: string;
+    graph: GraphDocument;
+  } | null>(null);
   const graphRef = useRef<GraphDocument>(graph);
   graphRef.current = graph;
   const pages = useMemo(() => normalizePages(graph.pages), [graph.pages]);
@@ -239,6 +246,42 @@ function LinkDrawApp() {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
+
+  const flushPersonalSave = useCallback(() => {
+    if (personalSaveTimerRef.current) {
+      window.clearTimeout(personalSaveTimerRef.current);
+      personalSaveTimerRef.current = null;
+    }
+    const pending = pendingPersonalSaveRef.current;
+    if (!pending) return;
+    pendingPersonalSaveRef.current = null;
+    const safeTitle = pending.title.trim() || 'Untitled Board';
+    void savePersonalBoardGraph(
+      pending.uid,
+      pending.boardId,
+      safeTitle,
+      pending.description,
+      pending.graph
+    ).catch((err) => {
+      const msg = err instanceof Error ? err.message : 'Unable to save board.';
+      notify(`Save failed: ${msg}`);
+    });
+  }, [notify]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') flushPersonalSave();
+    };
+    window.addEventListener('pagehide', flushPersonalSave);
+    window.addEventListener('beforeunload', flushPersonalSave);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushPersonalSave);
+      window.removeEventListener('beforeunload', flushPersonalSave);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      flushPersonalSave();
+    };
+  }, [flushPersonalSave]);
 
   // Theme class sync
   useEffect(() => {
@@ -494,19 +537,21 @@ function LinkDrawApp() {
       } else {
         if (personalSaveTimerRef.current) window.clearTimeout(personalSaveTimerRef.current);
         const targetBoardId = activeBoard.id;
-        const targetTitle = activeBoard.title;
+        const targetTitle = activeBoard.title.trim() || 'Untitled Board';
         const targetDesc = activeBoard.description;
+        pendingPersonalSaveRef.current = {
+          uid: user.uid,
+          boardId: targetBoardId,
+          title: targetTitle,
+          description: targetDesc,
+          graph: nextGraph,
+        };
         personalSaveTimerRef.current = window.setTimeout(() => {
-          savePersonalBoardGraph(user.uid, targetBoardId, targetTitle, targetDesc, nextGraph).catch(
-            (err) => {
-              const msg = err instanceof Error ? err.message : 'Unable to save board.';
-              notify(`Save failed: ${msg}`);
-            }
-          );
-        }, 350);
+          flushPersonalSave();
+        }, 80);
       }
     },
-    [user, activeBoard, notify]
+    [user, activeBoard, notify, flushPersonalSave]
   );
 
   const commitPageGraph = useCallback(
@@ -918,6 +963,7 @@ function LinkDrawApp() {
 
   // Workspace Handlers
   const handleSelectBoard = (board: WorkspaceBoard) => {
+    flushPersonalSave();
     setUndoStack([]);
     setRedoStack([]);
     clearCanvasSelection();
@@ -949,6 +995,7 @@ function LinkDrawApp() {
     customGraph?: GraphDocument;
   }) => {
     if (!user) return;
+    flushPersonalSave();
     const rawInitial = opts.customGraph ?? createStarterTemplate(opts.template);
     const normPages = normalizePages(rawInitial.pages);
     const initialGraph: GraphDocument = { ...rawInitial, pages: normPages };
@@ -1010,6 +1057,7 @@ function LinkDrawApp() {
 
   const handlePromoteToShared = async (board: WorkspaceBoard) => {
     if (!user) return;
+    flushPersonalSave();
     const sourceGraph = cloneGraph(board.graphData ?? EMPTY_GRAPH);
     const displayName = user.displayName || user.email || 'User';
     const created = await createCollabBoard(
@@ -1573,7 +1621,10 @@ function LinkDrawApp() {
                 }}
                 onFocusNodeOrEdge={focusNodeOrEdgeOnCanvas}
                 pendingOsintSeed={pendingOsintSeed}
-                onSignOut={() => signOutUser()}
+                onSignOut={() => {
+                  flushPersonalSave();
+                  return signOutUser();
+                }}
                 onNotify={notify}
               />
             );

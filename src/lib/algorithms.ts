@@ -45,6 +45,25 @@ export const CLUSTER_COLORS = [
   '#ffedd5',
   '#cffafe',
   '#ede9fe',
+  '#ecfccb',
+  '#ffe4e6',
+  '#fae8ff',
+  '#ccfbf1',
+];
+
+export const CLUSTER_BORDER_COLORS = [
+  '#2563eb',
+  '#16a34a',
+  '#d97706',
+  '#db2777',
+  '#4f46e5',
+  '#ea580c',
+  '#0891b2',
+  '#7c3aed',
+  '#65a30d',
+  '#e11d48',
+  '#c026d3',
+  '#0d9488',
 ];
 
 function buildAdj(nodes: GraphNode[], edges: GraphEdge[], directed: boolean) {
