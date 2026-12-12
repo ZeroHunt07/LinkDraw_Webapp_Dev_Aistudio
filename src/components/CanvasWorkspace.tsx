@@ -384,7 +384,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   }, [board.id, blurAllImages]);
   const [searchQuery, setSearchQuery] = useState('');
   const [showSearch, setShowSearch] = useState(false);
-  const [searchTypeFilter, setSearchTypeFilter] = useState<'all' | 'nodes' | 'stickies'>('all');
+  const [searchTypeFilter, setSearchTypeFilter] = useState<'all' | 'nodes' | 'edges' | 'stickies'>('all');
   const [searchStyleFilter, setSearchStyleFilter] = useState<
     'any' | 'filled' | 'unfilled' | 'connected' | 'isolated'
   >('any');
@@ -1287,11 +1287,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       if (n.filled !== false && n.color) colors.add(n.color.toLowerCase());
       if (n.borderColor) colors.add(n.borderColor.toLowerCase());
     }
+    for (const e of graph.edges) {
+      if (e.color) colors.add(e.color.toLowerCase());
+    }
     for (const s of graph.stickies) {
       if (s.color) colors.add(s.color.toLowerCase());
     }
-    return [...colors].slice(0, 10);
-  }, [graph.nodes, graph.stickies]);
+    return [...colors].slice(0, 12);
+  }, [graph.edges, graph.nodes, graph.stickies]);
 
   const hasSearchFilter =
     Boolean(searchQuery.trim()) ||
@@ -1301,12 +1304,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     searchColorFilter !== 'all' ||
     searchTagFilter !== 'all';
 
-  // Search & filter matching set (covers BOTH nodes and sticky notes as first-class entities)
-  const { matchingEntityIds, matchingEntityList } = useMemo(() => {
+  // Search & filter matching set (covers nodes, link lines/edges, and sticky notes)
+  const { matchingEntityIds, matchingEdgeIds, matchedEdgeEndpointIds, matchingEntityList } = useMemo(() => {
     if (!hasSearchFilter) {
       return {
         matchingEntityIds: null as Set<string> | null,
-        matchingEntityList: [] as { id: string; kind: 'node' | 'sticky'; x: number; y: number }[],
+        matchingEdgeIds: null as Set<string> | null,
+        matchedEdgeEndpointIds: null as Set<string> | null,
+        matchingEntityList: [] as { id: string; kind: 'node' | 'edge' | 'sticky'; x: number; y: number }[],
       };
     }
 
@@ -1317,10 +1322,16 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       deg.set(e.b, (deg.get(e.b) ?? 0) + 1);
     }
 
-    const set = new Set<string>();
-    const list: { id: string; kind: 'node' | 'sticky'; x: number; y: number }[] = [];
+    const entityPosMap = new Map<string, { x: number; y: number; text: string }>();
+    for (const n of graph.nodes) entityPosMap.set(n.id, { x: n.x, y: n.y, text: n.text });
+    for (const s of graph.stickies) entityPosMap.set(s.id, { x: s.x, y: s.y, text: s.text });
 
-    if (searchTypeFilter !== 'stickies') {
+    const set = new Set<string>();
+    const edgeSet = new Set<string>();
+    const edgeEndpointSet = new Set<string>();
+    const list: { id: string; kind: 'node' | 'edge' | 'sticky'; x: number; y: number }[] = [];
+
+    if (searchTypeFilter === 'all' || searchTypeFilter === 'nodes') {
       for (const n of graph.nodes) {
         if (searchStyleFilter === 'filled' && n.filled === false) continue;
         if (searchStyleFilter === 'unfilled' && n.filled !== false) continue;
@@ -1357,7 +1368,49 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       }
     }
 
-    if (searchTypeFilter !== 'nodes') {
+    if (searchTypeFilter === 'all' || searchTypeFilter === 'edges') {
+      const hasNodeOnlyFilter =
+        searchStyleFilter === 'filled' ||
+        searchStyleFilter === 'unfilled' ||
+        searchStyleFilter === 'isolated' ||
+        searchShapeFilter !== 'all' ||
+        searchTagFilter !== 'all';
+
+      if (!hasNodeOnlyFilter) {
+        for (const e of graph.edges) {
+          if (searchColorFilter !== 'all' && (e.color ?? '').toLowerCase() !== searchColorFilter) {
+            continue;
+          }
+
+          if (q) {
+            const weightToken = e.weight !== 1 ? `w:${e.weight}` : '';
+            const hitsEdgeQuery =
+              (e.label ?? '').toLowerCase().includes(q) ||
+              e.lineStyle.toLowerCase().includes(q) ||
+              e.type.toLowerCase().includes(q) ||
+              (weightToken !== '' && weightToken.toLowerCase().includes(q));
+            if (!hitsEdgeQuery) continue;
+          }
+
+          edgeSet.add(e.id);
+          edgeEndpointSet.add(e.a);
+          edgeEndpointSet.add(e.b);
+
+          const ptA = entityPosMap.get(e.a);
+          const ptB = entityPosMap.get(e.b);
+          const mx = ptA && ptB ? (ptA.x + ptB.x) / 2 : ptA?.x ?? ptB?.x ?? 0;
+          const my =
+            e.a === e.b && ptA
+              ? ptA.y - 60
+              : ptA && ptB
+              ? (ptA.y + ptB.y) / 2
+              : ptA?.y ?? ptB?.y ?? 0;
+          list.push({ id: e.id, kind: 'edge', x: mx, y: my });
+        }
+      }
+    }
+
+    if (searchTypeFilter === 'all' || searchTypeFilter === 'stickies') {
       for (const s of graph.stickies) {
         if (searchStyleFilter === 'filled' || searchStyleFilter === 'unfilled') continue;
         if (searchStyleFilter === 'connected' && (deg.get(s.id) ?? 0) === 0) continue;
@@ -1384,7 +1437,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       }
     }
 
-    return { matchingEntityIds: set, matchingEntityList: list };
+    return {
+      matchingEntityIds: set,
+      matchingEdgeIds: edgeSet,
+      matchedEdgeEndpointIds: edgeEndpointSet,
+      matchingEntityList: list,
+    };
   }, [
     graph.edges,
     graph.nodes,
@@ -1409,6 +1467,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     cam.oy = rect.height / 2 - target.y * cam.scale;
     if (target.kind === 'node') {
       onSelectionChange([target.id], null, null);
+    } else if (target.kind === 'edge') {
+      onSelectionChange([], target.id, null);
     } else {
       onSelectionChange([], null, target.id);
     }
@@ -2355,22 +2415,44 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
             const isSelected = edge.id === selectedEdgeId;
             const isAlgoHighlighted = highlightedEdgeIds.has(edge.id);
-            const dimmed =
+            const isSearchEdgeMatch = Boolean(matchingEdgeIds?.has(edge.id));
+            const isSearchBridgeMatch = Boolean(
               matchingEntityIds &&
-              !matchingEntityIds.has(edge.a) &&
-              !matchingEntityIds.has(edge.b);
+                matchingEntityIds.has(edge.a) &&
+                matchingEntityIds.has(edge.b)
+            );
+            const isSearchLit = isSearchEdgeMatch || isSearchBridgeMatch;
+            const hasEitherMatchingNode = Boolean(
+              matchingEntityIds &&
+                (matchingEntityIds.has(edge.a) || matchingEntityIds.has(edge.b))
+            );
+            const dimmed =
+              Boolean(matchingEntityIds || matchingEdgeIds) &&
+              !isSearchEdgeMatch &&
+              !hasEitherMatchingNode;
 
             ctx.save();
             ctx.globalAlpha = dimmed ? 0.18 : 1;
 
-            // Selection / Algo Halo
-            if (isSelected || isAlgoHighlighted) {
+            // Selection / Algo / Search Glow Halo
+            if (isSelected || isAlgoHighlighted || isSearchLit) {
+              ctx.save();
               ctx.beginPath();
               geom.points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
-              ctx.strokeStyle = isAlgoHighlighted ? '#f59e0b' : '#2563eb';
-              ctx.lineWidth = edge.width + 5;
-              ctx.globalAlpha = dimmed ? 0.12 : 0.35;
+              const haloColor = isAlgoHighlighted
+                ? '#f59e0b'
+                : isSearchLit && !isSelected
+                ? '#38bdf8'
+                : '#2563eb';
+              ctx.strokeStyle = haloColor;
+              ctx.lineWidth = edge.width + (isSearchLit ? 7 : 5);
+              ctx.globalAlpha = dimmed ? 0.12 : isSearchLit ? 0.45 : 0.35;
+              if (isSearchLit && !isAlgoHighlighted) {
+                ctx.shadowColor = '#38bdf8';
+                ctx.shadowBlur = 10;
+              }
               ctx.stroke();
+              ctx.restore();
               ctx.globalAlpha = dimmed ? 0.18 : 1;
             }
 
@@ -2379,10 +2461,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             geom.points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
             ctx.strokeStyle = isAlgoHighlighted
               ? '#d97706'
+              : isSearchLit
+              ? theme === 'light'
+                ? '#0284c7'
+                : '#38bdf8'
               : theme === 'high_contrast'
               ? '#22d3ee'
               : edge.color;
-            ctx.lineWidth = edge.width;
+            ctx.lineWidth = isSearchLit ? Math.max(edge.width + 0.8, 2.4) : edge.width;
             if (edge.lineStyle === 'dashed') ctx.setLineDash([8, 5]);
             else if (edge.lineStyle === 'dotted') ctx.setLineDash([2.5, 4.5]);
             else ctx.setLineDash([]);
@@ -2412,12 +2498,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               const pPos = samplePointAlongPolyline(geom.points, flowPhaseRef.current);
               ctx.beginPath();
               ctx.arc(pPos.x, pPos.y, Math.max(2.6, edge.width * 1.4), 0, Math.PI * 2);
-              ctx.fillStyle = isAlgoHighlighted ? '#fbbf24' : '#3b82f6';
+              ctx.fillStyle = isAlgoHighlighted
+                ? '#fbbf24'
+                : isSearchLit
+                ? '#38bdf8'
+                : '#3b82f6';
               ctx.fill();
             }
 
-            // Edge Label Pill (LOD: hide below 0.35x zoom)
-            const showsLabelPill = cam.scale >= 0.35 && Boolean(edge.label || edge.weight !== 1);
+            // Edge Label Pill (LOD: hide below 0.35x zoom, or always show if edge matched search)
+            const showsLabelPill =
+              (cam.scale >= 0.35 || isSearchEdgeMatch) &&
+              Boolean(edge.label || edge.weight !== 1);
             if (showsLabelPill) {
               const labelText = edge.label
                 ? edge.weight !== 1
@@ -2428,13 +2520,29 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               const tw = ctx.measureText(labelText).width;
               const pw = tw + 14;
               const ph = 20;
-              ctx.fillStyle = theme === 'light' ? 'rgba(255,255,255,0.92)' : 'rgba(15,23,42,0.92)';
-              ctx.strokeStyle = theme === 'light' ? '#cbd5e1' : '#334155';
-              ctx.lineWidth = 1;
+              ctx.fillStyle = isSearchEdgeMatch
+                ? theme === 'light'
+                  ? '#e0f2fe'
+                  : 'rgba(14, 116, 144, 0.92)'
+                : theme === 'light'
+                ? 'rgba(255,255,255,0.92)'
+                : 'rgba(15,23,42,0.92)';
+              ctx.strokeStyle = isSearchEdgeMatch
+                ? '#0ea5e9'
+                : theme === 'light'
+                ? '#cbd5e1'
+                : '#334155';
+              ctx.lineWidth = isSearchEdgeMatch ? 1.6 : 1;
               drawRoundedRect(ctx, geom.labelPos.x - pw / 2, geom.labelPos.y - ph / 2, pw, ph, 6);
               ctx.fill();
               ctx.stroke();
-              ctx.fillStyle = theme === 'light' ? '#0f172a' : '#f1f5f9';
+              ctx.fillStyle = isSearchEdgeMatch
+                ? theme === 'light'
+                  ? '#0369a1'
+                  : '#f0f9ff'
+                : theme === 'light'
+                ? '#0f172a'
+                : '#f1f5f9';
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
               ctx.fillText(labelText, geom.labelPos.x, geom.labelPos.y + 0.5);
@@ -2557,10 +2665,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             const isSelected = selNodeSet.has(node.id);
             const isAlgoHighlight = highlightedNodeIds.has(node.id);
             const isConnectSrc = connectSourceId === node.id;
-            const dimmed = matchingEntityIds ? !matchingEntityIds.has(node.id) : false;
+            const isSearchNodeMatch = Boolean(matchingEntityIds?.has(node.id));
+            const isEndpointOfMatchedEdge = Boolean(matchedEdgeEndpointIds?.has(node.id));
+            const dimmed = matchingEntityIds
+              ? !isSearchNodeMatch && !isEndpointOfMatchedEdge
+              : false;
 
             ctx.save();
-            ctx.globalAlpha = dimmed ? 0.16 : 1;
+            ctx.globalAlpha = dimmed ? 0.16 : !isSearchNodeMatch && isEndpointOfMatchedEdge ? 0.55 : 1;
 
             // Collaborator live presence ring + pill
             const collabs = presenceByNode.get(node.id);
@@ -2596,11 +2708,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               ctx.restore();
             }
 
-            // Selection / Algo Highlight Ring
-            if (isSelected || isAlgoHighlight || isConnectSrc) {
+            // Selection / Algo / Search Highlight Ring
+            if (isSelected || isAlgoHighlight || isConnectSrc || isSearchNodeMatch) {
               ctx.save();
-              ctx.strokeStyle = isAlgoHighlight ? '#f59e0b' : '#2563eb';
-              ctx.lineWidth = 3;
+              ctx.strokeStyle = isAlgoHighlight
+                ? '#f59e0b'
+                : isSelected || isConnectSrc
+                ? '#2563eb'
+                : '#0ea5e9';
+              ctx.lineWidth = isSelected || isAlgoHighlight || isConnectSrc ? 3 : 2.4;
               drawRoundedRect(
                 ctx,
                 node.x - node.w / 2 - 5,
@@ -2718,15 +2834,27 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             const isSelected = sticky.id === selectedStickyId;
             const isAlgoHighlight = highlightedNodeIds.has(sticky.id);
             const isConnectSrc = connectSourceId === sticky.id;
-            const dimmed = matchingEntityIds ? !matchingEntityIds.has(sticky.id) : false;
+            const isSearchStickyMatch = Boolean(matchingEntityIds?.has(sticky.id));
+            const isEndpointOfMatchedEdge = Boolean(matchedEdgeEndpointIds?.has(sticky.id));
+            const dimmed = matchingEntityIds
+              ? !isSearchStickyMatch && !isEndpointOfMatchedEdge
+              : false;
 
             ctx.save();
-            ctx.globalAlpha = dimmed ? 0.16 : 1;
+            ctx.globalAlpha = dimmed
+              ? 0.16
+              : !isSearchStickyMatch && isEndpointOfMatchedEdge
+              ? 0.55
+              : 1;
 
-            if (isSelected || isAlgoHighlight || isConnectSrc) {
+            if (isSelected || isAlgoHighlight || isConnectSrc || isSearchStickyMatch) {
               ctx.save();
-              ctx.strokeStyle = isAlgoHighlight ? '#f59e0b' : '#2563eb';
-              ctx.lineWidth = 3;
+              ctx.strokeStyle = isAlgoHighlight
+                ? '#f59e0b'
+                : isSelected || isConnectSrc
+                ? '#2563eb'
+                : '#0ea5e9';
+              ctx.lineWidth = isSelected || isAlgoHighlight || isConnectSrc ? 3 : 2.4;
               drawRoundedRect(
                 ctx,
                 sticky.x - sticky.w / 2 - 5,
@@ -2987,6 +3115,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     connectSourceId,
     highlightedEdgeIds,
     highlightedNodeIds,
+    matchedEdgeEndpointIds,
+    matchingEdgeIds,
     matchingEntityIds,
     presence,
     selectedEdgeId,
@@ -3769,7 +3899,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   jumpToSearchMatch(e.shiftKey ? -1 : 1);
                 }
               }}
-              placeholder="Search nodes, stickies, tags, metadata..."
+              placeholder="Search nodes, links, stickies, tags..."
               className="flex-1 min-w-0 text-xs bg-transparent text-slate-900 dark:text-slate-100 focus:outline-none"
             />
             {hasSearchFilter && (
@@ -3811,11 +3941,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           </div>
 
           {/* Element Type Filter */}
-          <div className="grid grid-cols-3 gap-1">
+          <div className="grid grid-cols-4 gap-1">
             {(
               [
                 { id: 'all', label: 'All' },
                 { id: 'nodes', label: 'Nodes' },
+                { id: 'edges', label: 'Links' },
                 { id: 'stickies', label: 'Stickies' },
               ] as const
             ).map((opt) => (

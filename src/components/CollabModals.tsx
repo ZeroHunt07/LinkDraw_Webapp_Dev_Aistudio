@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Copy, Crosshair, LogOut, MessageSquare, Send, Trash2, UserMinus, Users, X } from 'lucide-react';
 import type { BoardComment, CollabPresence, GraphNode, WorkspaceBoard } from '../types/linkdraw';
+import { ConfirmBoardActionModal } from './ConfirmBoardActionModal';
 
 interface CommentsDrawerProps {
   board: WorkspaceBoard;
@@ -159,6 +160,7 @@ export const CollaboratorsModal: React.FC<CollaboratorsModalProps> = ({
   const [title, setTitle] = useState(board.title);
   const [description, setDescription] = useState(board.description);
   const [saving, setSaving] = useState(false);
+  const [pendingAction, setPendingAction] = useState<'delete' | 'leave' | null>(null);
 
   const memberUids = board.memberUids ?? [board.ownerId];
   const onlineSet = new Set(presence.map((p) => p.uid));
@@ -300,10 +302,7 @@ export const CollaboratorsModal: React.FC<CollaboratorsModalProps> = ({
           {isOwner ? (
             <button
               type="button"
-              onClick={async () => {
-                await onDeleteBoard();
-                onClose();
-              }}
+              onClick={() => setPendingAction('delete')}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg"
             >
               <Trash2 className="w-3.5 h-3.5" /> Delete Board
@@ -311,10 +310,7 @@ export const CollaboratorsModal: React.FC<CollaboratorsModalProps> = ({
           ) : (
             <button
               type="button"
-              onClick={async () => {
-                await onLeaveBoard();
-                onClose();
-              }}
+              onClick={() => setPendingAction('leave')}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg"
             >
               <LogOut className="w-3.5 h-3.5" /> Leave Board
@@ -329,6 +325,22 @@ export const CollaboratorsModal: React.FC<CollaboratorsModalProps> = ({
           </button>
         </div>
       </div>
+
+      {pendingAction && (
+        <ConfirmBoardActionModal
+          board={board}
+          mode={pendingAction}
+          onConfirm={async () => {
+            if (pendingAction === 'delete') {
+              await onDeleteBoard();
+            } else {
+              await onLeaveBoard();
+            }
+            onClose();
+          }}
+          onClose={() => setPendingAction(null)}
+        />
+      )}
     </div>
   );
 };

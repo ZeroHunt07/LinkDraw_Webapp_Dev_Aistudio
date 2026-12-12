@@ -26,6 +26,7 @@ import type {
 import { exportLinkDrawJSON, parseLinkDrawJSON, triggerFileDownload } from '../lib/exportEngine';
 import { fetchCollabBoardGraph } from '../lib/firestoreSync';
 import { PWAInstallButton } from './PWAInstallButton';
+import { ConfirmBoardActionModal } from './ConfirmBoardActionModal';
 
 interface WorkspacesHomeProps {
   uid: string;
@@ -112,6 +113,12 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
   const [inviteInput, setInviteInput] = useState('');
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState('');
+
+  // Delete / leave verification modal state
+  const [pendingBoardAction, setPendingBoardAction] = useState<{
+    board: WorkspaceBoard;
+    mode: 'delete' | 'leave';
+  } | null>(null);
 
   const fileRef = useRef<HTMLInputElement | null>(null);
 
@@ -509,14 +516,14 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
                         <Download className="w-4 h-4" />
                       </button>
                       <button
-                        onClick={() =>
+                        onClick={() => {
+                          const actionMode =
+                            board.kind === 'shared' && !isOwner ? 'leave' : 'delete';
                           runOrUnlock(
-                            board.kind === 'shared' && !isOwner
-                              ? 'Leave Workspace'
-                              : 'Delete Workspace',
-                            () => onDeleteOrLeaveBoard(board)
-                          )
-                        }
+                            actionMode === 'leave' ? 'Leave Workspace' : 'Delete Workspace',
+                            () => setPendingBoardAction({ board, mode: actionMode })
+                          );
+                        }}
                         title={board.kind === 'shared' && !isOwner ? 'Leave board' : 'Delete board'}
                         className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
                       >
@@ -688,6 +695,15 @@ export const WorkspacesHome: React.FC<WorkspacesHomeProps> = ({
             </form>
           </div>
         </div>
+      )}
+
+      {pendingBoardAction && (
+        <ConfirmBoardActionModal
+          board={pendingBoardAction.board}
+          mode={pendingBoardAction.mode}
+          onConfirm={() => onDeleteOrLeaveBoard(pendingBoardAction.board)}
+          onClose={() => setPendingBoardAction(null)}
+        />
       )}
     </div>
   );
